@@ -2,6 +2,7 @@
 hooks/ calls these functions. Linux reads /proc as before; Windows uses the Win32 API through
 ctypes, so there is still nothing to install. Python 3.8 compatible.
 """
+import json
 import os
 import shlex
 import shutil
@@ -290,6 +291,19 @@ def shell_line(env, command, shell="sh"):
                 + "".join(f' & set "{k}="' for k in env))
     return ("".join(f"{k}={shlex.quote(v)} " for k, v in env.items())
             + " ".join(shlex.quote(a) for a in command))
+
+
+def shell_in(herdr, pane):
+    """"free" when the pane's shell waits for a command, "busy" when something runs in it, "gone"
+    when there is no such pane, None when herdr doesn't say. `herdr` runs its command line."""
+    try:
+        out = herdr("pane", "process-info", "--pane", pane, timeout=20)
+        if "pane_not_found" in out.stdout + out.stderr:
+            return "gone"
+        info = json.loads(out.stdout)["result"]["process_info"]
+        return "free" if info["foreground_process_group_id"] == info["shell_pid"] else "busy"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
 
 
 def without_env(name, command):

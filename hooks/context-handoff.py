@@ -76,10 +76,11 @@ AUTHOR = re.compile(r"\b(user|owner|agent|orchestrator|lead)\b", re.I)
 # Several D-numbers in a row: "D1", "**D1**/D2", "D1, D2, and D3".
 IDS = (r"(?:\*\*)?D\d+[a-z]?\b(?:\*\*)?"
        r"(?:\s*(?:,\s*and\b|,|/|&|\band\b)\s*(?:\*\*)?D\d+[a-z]?\b(?:\*\*)?)*")
-# The decisions an entry ends: those right after one of these words. Others in it are references.
-ENDS = re.compile(r"\b(?:no longer in force|no longer binding|replac(?:es|ed|ing)|"
-                  r"supersed(?:es|ed|ing)|ends|ended|overrid(?:es|den|ing)|instead of|withdraws)\b"
-                  rf"[\s:]*({IDS})", re.I)
+# The decisions an entry ends: those right after one of these words, which start a clause.
+# "considered replacing D1" ends nothing, and "replaces D1's limit" changes only a part of D1.
+ENDS = re.compile(r"(?:^|[.,:;(\u2013\u2014-])[\s\"\u201c*]*(?:this )?"
+                  r"(?:no longer in force|replaces|supersedes)\b"
+                  rf"[\s:]*({IDS})(?!['\u2019]s)", re.I)
 LISTED = re.compile(rf"^\s{{0,3}}(?:[-*+]\s+)?{IDS}", re.M)
 ROOT = Path.home() / ".claude" / "handoffs"
 SEALED = ".decisions.sealed"  # the log as of the last handoff, for the append-only check
@@ -126,7 +127,7 @@ the older log. It is edited in place, not rewritten from memory: a line per deci
 come first. Every line starts with its D-number, so a rule that has none gets a log entry first. \
 Every decision of the user is on the list until a log entry ends it. A line leaves the list \
 only when its decision was replaced or no longer affects the remaining work, and a new log entry \
-says so ("no longer in force: D3, D7, because ..."). \
+says so ("no longer in force: D3, D7, because ...", or "Replaces D3: ..."). \
 The list stays under {limit} characters."""
 
 LOG_HEADER = """\
@@ -430,8 +431,9 @@ def log_reading(lineage):
 
 
 def takeover_path(pane):
-    """The pane's failed takeover, which `orch watchdog` retries: its job plus name, saved (the
-    consumed handoff, once it is), tries, failed (when), error and trying (when a retry began)."""
+    """The pane's takeover while it runs and after it failed, when `orch watchdog` retries it: its
+    job plus name, saved (the consumed handoff, once it is), tries (failures so far), failed (when)
+    and trying (when the attempt that runs now began)."""
     return ROOT / "takeovers" / f"{pane.replace(':', '-')}.json"
 
 
@@ -631,6 +633,18 @@ def relaunch_args(argv, model, effort):
     return out + (["--model", model] if model else []) + (["--effort", effort] if effort else [])
 
 
+def respawn_due(state, lineage):
+    """Whether the written handoff starts a takeover now. One that failed is the watchdog's to
+    retry; only a handoff written after that starts another."""
+    last = load(takeover_path(os.environ["HERDR_PANE_ID"]))
+    if time.time() - (last.get("trying") or 0) < RETRY_BUSY:
+        return False  # one runs in this pane
+    if "respawned" not in state:
+        return True
+    failed = last.get("failed") if last.get("dir") == str(lineage) else None
+    return written_since(lineage / "handoff.md", max(state["respawned"], failed or 0))
+
+
 def start_respawn(data, lineage, model):
     pane = os.environ["HERDR_PANE_ID"]
     if background():
@@ -641,12 +655,6 @@ def start_respawn(data, lineage, model):
     pid = claude_pid()
     if not pid:
         return False
-    tries, failed = 0, load(takeover_path(pane))
-    if failed.get("dir") == str(lineage) and not written_since(lineage / "handoff.md",
-                                                               failed.get("failed") or 0):
-        tries = failed.get("tries") or 0  # the same handoff: go on counting
-        if tries >= TAKEOVER_TRIES or time.time() - (failed.get("trying") or 0) < RETRY_BUSY:
-            return False  # left to the owner, or the watchdog is at it
     argv = orch_os.argv(pid)[1:]
     effort = (data.get("effort") or {}).get("level") or os.environ.get("CLAUDE_EFFORT")
     env = {k: os.environ[k] for k in ("CLAUDE_CONFIG_DIR",) if os.environ.get(k)}
@@ -669,8 +677,10 @@ def start_respawn(data, lineage, model):
            "account": switch["account"] if switch else None,
            "reason": (switch or {}).get("reason"),
            "session": data.get("session_id"), "transcript": data.get("transcript_path"),
-           "created": time.time(), "tries": tries}
-    takeover_path(pane).unlink(missing_ok=True)  # this attempt replaces the watchdog's
+           "created": time.time()}
+    path = takeover_path(pane)  # kept from the start: no second one begins while it runs
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({**job, "trying": time.time()}))
     orch_os.spawn_detached([sys.executable, os.path.abspath(__file__), "--respawn", json.dumps(job)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
@@ -707,17 +717,18 @@ def respawn(job):
         path.write_text(json.dumps({**kept, "saved": job.get("saved"), **fields}))
 
     def keep():
-        """Keep a failed takeover for the watchdog, and let the old session's next turn end start
-        it again. Returns what happens next, for the alert."""
+        """Keep a failed takeover for the watchdog. Returns what happens next, for the alert."""
         tries = (job.get("tries") or 0) + 1
         record(tries=tries, failed=time.time())
         if tries >= TAKEOVER_TRIES:
             return f"; try {tries} of {TAKEOVER_TRIES}, so it needs you"
-        if not job.get("saved"):
-            unmark()
         return f"; try {tries} of {TAKEOVER_TRIES}, the watchdog tries again when the pane is free"
 
     def fail(text):
+        try:
+            text += held(pane_agent())
+        except Exception:  # noqa: BLE001 herdr may be what failed
+            pass
         if not resume:
             text += keep()
         say("FAILED: " + text)
@@ -727,25 +738,24 @@ def respawn(job):
              f"{pane}: {text}", pane, push=True)
         return False
 
-    def unmark():
-        """The old session's next turn end starts the takeover again."""
-        if job.get("session"):
-            state_path = ROOT / "state" / f"{job['session']}.json"
-            state = load(state_path)
-            for key in ("respawned", "stop_tasks"):
-                state.pop(key, None)
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps(state))
-
     def postpone(text):
-        """Leave the old agent be; its next turn end starts the takeover again."""
+        """Leave the pane be: the old agent's next turn end starts the takeover again, or the
+        watchdog does if it was a retry."""
         if resume:  # nothing was touched: refuse, the caller says so
             say("account switch refused: " + text)
             print(text, file=sys.stderr)
             return False
-        unmark()
-        if job.get("tries"):
+        if job.get("retry"):
             record()  # no failure, but the ones before it still count
+        else:
+            if job.get("session"):
+                state_path = ROOT / "state" / f"{job['session']}.json"
+                state = load(state_path)
+                for key in ("respawned", "stop_tasks"):
+                    state.pop(key, None)
+                state_path.parent.mkdir(parents=True, exist_ok=True)
+                state_path.write_text(json.dumps(state))
+            takeover_path(pane).unlink(missing_ok=True)
         say("postponed: " + text)
         return False
 
@@ -791,11 +801,13 @@ def respawn(job):
             return False
 
     def ours(agent):
-        """Whether the agent in the pane is the one a failed attempt started, not prompted yet."""
+        """Whether the agent in the pane is the one a failed attempt started, not prompted yet. The
+        old session, opened again, has the same lineage."""
         session = (agent.get("agent_session") or {}).get("value")
         turn = load(status_path(pane))
         worked = turn.get("session") == session and turn.get("event") == "Stop"
-        return (load(ROOT / "state" / f"{session}.json").get("dir") == job["dir"] and not worked)
+        return (session != job.get("session") and not worked
+                and load(ROOT / "state" / f"{session}.json").get("dir") == job["dir"])
 
     def leave_alone(agent):
         """A retry that finds another agent in the pane: nothing is left to do there."""
@@ -853,7 +865,6 @@ def respawn(job):
             time.sleep(1)
         else:  # the shell didn't come back: whatever runs there would read the command as text
             return fail("the pane still has an agent after /exit, so nothing typed there"
-                        + held(pane_agent())
                         + (f"; handoff in {job['dir']}" if job.get("dir") else ""))
         return None
 
@@ -864,6 +875,9 @@ def respawn(job):
             name, there = job.get("name"), pane_agent()
             if there and not job.get("saved"):
                 return leave_alone(there)
+            # No agent doesn't mean a free pane: an editor can have started there since.
+            if not there and orch_os.shell_in(herdr, pane) != "free":
+                return postpone("the pane's shell isn't waiting for a command")
         else:
             there = None
             agent = json.loads(herdr("agent", "get", pane).stdout)["result"]["agent"]
@@ -1005,7 +1019,7 @@ def threshold(event, data, base, state_path):
         save()
         return {"decision": "block", "systemMessage": "Handoff written; the decision log is not.",
                 "reason": f"{POLICY}: {problem}"}
-    if event == "Stop" and IN_HERDR and written and "respawned" not in state:
+    if event == "Stop" and IN_HERDR and written and respawn_due(state, lineage):
         tasks = data.get("background_tasks") or []
         if tasks:  # exiting would kill them; the Stop after the last one ends retries
             waiting = (f"Handoff written; the respawn waits for {len(tasks)} background "
