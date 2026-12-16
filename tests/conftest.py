@@ -39,8 +39,6 @@ if os.name == "nt":
         "test_respawn_of_account_1_clears_the_shells_config_dir": LINE,
         "test_a_queued_account_switch_applies_at_the_takeover": LINE,
         "test_account_switch_now_resumes_the_session_on_the_other_account": LINE,
-        "test_new_starts_an_orchestrator_with_its_brief_log_and_run": LINE,
-        "test_dry_run_prints_every_step_and_changes_nothing": LINE,
     }
     SKIP_PREFIX = {
         "test_points_need_a_capture_from_before_the_window_opened": "no time.tzset",

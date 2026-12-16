@@ -181,7 +181,8 @@ def test_refused_before_anything_is_sent(world, capsys, argv, error):
 
 
 def test_the_program_prints_why_a_subcommand_refused(tmp_path):
-    out = subprocess.run([sys.executable, str(ORCH), "new", "--cwd", "/no/such/folder", "--goal",
-                          "x", "--until", "+1h"], capture_output=True, text=True, check=False,
+    out = subprocess.run([sys.executable, str(ORCH), "review", "--repo", str(ORCH.parent), "--intent",
+                          "/no/such/file"],
+                         capture_output=True, text=True, check=False,
                          env=dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path)))
-    assert out.returncode == 2 and "is not a folder" in out.stderr
+    assert out.returncode == 2 and "--intent" in out.stderr and "No such file" in out.stderr

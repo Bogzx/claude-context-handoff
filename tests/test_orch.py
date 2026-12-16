@@ -70,6 +70,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(orch, "CONFIG", tmp_path / "config" / ".env")
     monkeypatch.setattr(orch, "_TAILNET_NAME", ["box1"])  # as if `tailscale status` said so
     monkeypatch.delenv("ORCH_NOTIFY_CMD", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
     w.agent(BOSS, "idle", seq=1)
     return w
 
@@ -661,21 +662,6 @@ def test_watchdog_wakes_an_orchestrator_that_nothing_would_wake(world):
     assert "nothing would wake you" in text
 
 
-def test_watchdog_leaves_an_orchestrator_alone_while_its_plan_waits_for_the_owner(world):
-    world.run("run", "start", "--until", "+8h", "--goal", "new run")  # no workers yet
-    world.turn_end(BOSS, ago=2 * 3600)  # idle two hours: past ORCH_SILENT
-    world.run("ask", "--kind", "plan", "--option", "Approve and start workers", "Plan ready")
-
-    world.run("watchdog")
-    assert world.prompts == []
-
-    [q] = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"]
-    world.run("answer", q["id"], "Approve and start workers")
-    world.prompts.clear()
-    world.run("watchdog")  # approved: idle with no workers is worth a nudge again
-    assert [p for p, _ in world.prompts] == [BOSS]
-
-
 def test_watchdog_tells_the_owner_when_nudges_are_ignored(world, tmp_path, monkeypatch):
     pushed = push_log(tmp_path, monkeypatch)
     start_run(world)
@@ -865,6 +851,62 @@ def test_answer_prompts_the_asker_once(world, capsys):
     assert len(world.prompts) == 1
 
 
+def test_the_asker_closes_a_question_answered_in_its_chat_without_prompting_itself(
+        world, monkeypatch, capsys):
+    start_run(world)
+    world.run("ask", "Merge PR #4?")
+    [q] = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"]
+    monkeypatch.setenv("HERDR_PANE_ID", BOSS)
+
+    assert world.run("answer", q["id"], "yes, merge") == 0
+
+    assert world.prompts == []
+    [q] = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"]
+    assert q["answer"] == "yes, merge" and q["answered"] == world.t
+    assert world.events()[-1]["kind"] == "answer" and "prompted" not in capsys.readouterr().out
+
+
+def test_an_answer_from_another_pane_prompts_the_asker_or_records_nothing(world, monkeypatch):
+    start_run(world)
+    world.run("ask", "Go?")
+    path = world.root / "runs" / "w1-p0.json"
+    [q] = json.loads(path.read_text())["questions"]
+    monkeypatch.setenv("HERDR_PANE_ID", W1)
+    with monkeypatch.context() as m:
+        m.setattr(world.orch, "prompt", lambda pane, text: False)
+        with pytest.raises(SystemExit):
+            world.run("answer", q["id"], "yes")
+    assert json.loads(path.read_text())["questions"][0]["answered"] is None
+
+    world.run("answer", q["id"], "yes")
+
+    assert [pane for pane, _ in world.prompts] == [BOSS]
+
+
+def test_status_shows_a_question_from_before_questions_had_ids(world, capsys):
+    start_run(world)
+    path = world.root / "runs" / "w1-p0.json"
+    path.write_text(json.dumps(dict(json.loads(path.read_text()),
+                                    questions=[{"time": T0, "text": "OK to deploy?"}])))
+
+    assert world.run("status") == 0
+    assert "OK to deploy?" in capsys.readouterr().out
+
+
+def test_status_lists_the_open_questions_with_their_ids(world, capsys):
+    start_run(world)
+    world.run("ask", "First?")
+    world.run("ask", "Second?")
+    first, second = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"]
+    world.run("answer", first["id"], "ok")
+    capsys.readouterr()
+
+    world.run("status")
+
+    out = capsys.readouterr().out
+    assert second["id"] in out and "Second?" in out and first["id"] not in out
+
+
 def ask_with_default(world, by="+30m"):
     start_run(world)
     world.agent(BOSS, "idle")
@@ -972,8 +1014,7 @@ def test_a_default_is_taken_in_the_pass_that_ends_the_run_and_survives_its_save(
     (["--default", "Deploy", "--by", "+30m"], "the owner has to pick it"),
     (["--default", "Merge", "--by", "soon"], "can't read the time"),
     (["--default", "Merge", "--by", "2020-01-01 10:00"], "has passed"),
-    (["--default", "Merge", "--by", "+30m", "--kind", "plan"], "a plan waits"),
-], ids=["no by", "no default", "not an option", "dangerous", "bad time", "past", "plan"])
+], ids=["no by", "no default", "not an option", "dangerous", "bad time", "past"])
 def test_a_default_silence_could_not_be_trusted_with_is_refused(world, argv, error):
     start_run(world)
 
@@ -1027,7 +1068,7 @@ def test_status_json_shows_open_questions_reports_and_accounts(world, capsys):
     first = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"][0]
     world.run("answer", first["id"], "ok")
     world.orch.write_report(BOSS, {"role": "orchestrator", "summary": "3 of 5 fixes",
-                                   "progress": {"done": 3, "total": 5}})
+                                   "state": "waiting_on_workers"})
     world.orch.write_report(W1, {"role": "worker", "summary": "fixed #12", "status": "done"})
     path = world.root / "agents" / "w1-p1.json"
     path.write_text(json.dumps(dict(json.loads(path.read_text()), account="2")))
@@ -1039,7 +1080,7 @@ def test_status_json_shows_open_questions_reports_and_accounts(world, capsys):
     answered, second = data["questions"]  # answered: shown for 10 minutes, with the answer
     assert answered["text"] == "First?" and answered["answer"] == "ok"
     assert answered["answered"] == world.t and second["answered"] is None
-    assert data["report"]["progress"] == {"done": 3, "total": 5}
+    assert data["report"]["state"] == "waiting_on_workers"
     w1 = data["workers"][0]
     assert w1["report"]["summary"] == "fixed #12" and w1["account"] == "2"
     assert w1["last"] == "all green"  # the report kept the Stop hook's fields
@@ -1047,129 +1088,6 @@ def test_status_json_shows_open_questions_reports_and_accounts(world, capsys):
     world.t += 10 * 60 + 1
     world.run("status", "--json")
     assert [q["text"] for q in json.loads(capsys.readouterr().out)["questions"]] == ["Second?"]
-
-
-# --- decisions --------------------------------------------------------------------------------
-
-LOG = """# Decision log
-
-Started 2026-11-05 10:00. Append-only.
-
-## Generation 1
-- **D1** 2026-11-05 10:40, user: "Use the MCP tool, not a CLI". Agent built orch_mcp.py.
-- **D2** 2026-11-05 10:50, agent: question ids are random hex. Why: no counter file to lock.
-- **D3** 2026-11-05 11:00, agent: poll herdr every 15 s.
-  The gateway samples state for the activity strip.
-
-## Generation 2: takeover by w1 in herdr pane w1:p0, 2026-11-05 12:00, from gen-01.md
-- D4 12:05, orchestrator: sample every 30 s instead of D3, because 15 s cost too much CPU.
-- **D5** 2026-11-05 12:10, the user (Alex): "drop the widget". Replaces **D2** and D1.
-- **D6** 2026-11-05 ~12:20, user proposed: "ship it today". Agent agreed.
-- **D7** 2026-11-05 12:30 EET (10:30 UTC), agent: shipped.
-- **D8** 2026-11-05 12:40 EET (date), agent: tagged v1.
-- **D9** 2026-11-05 12:50 EET, user (checking in at 12:49): "keep going". Agent kept going.
-- **D10** 2026-11-05 ~12:55, user picked option "Merge now, tag later (Recommended)": merged.
-"""
-
-
-def write_log(world, name, text, mtime):
-    lineage = world.root / "home-me-Repo-x" / name
-    lineage.mkdir(parents=True)
-    (lineage / "decisions.md").write_text(text)
-    os.utime(lineage / "decisions.md", (mtime, mtime))
-    return lineage / "decisions.md"
-
-
-def d_of(data, did):
-    return next(e for e in data["decisions"] if e["id"] == did)
-
-
-def test_decisions_parses_the_newest_log_of_the_pane(world, capsys):
-    write_log(world, "w1-p0-20261104-090000-aaaaaaaa", "- **D1** 09:00, agent: old.\n", 100)
-    log = write_log(world, "w1-p0-20261105-100000-bbbbbbbb", LOG, 200)
-    write_log(world, "w1-p00-20261105-100000-cccccccc", "- **D1** 09:00, agent: other.\n", 300)
-
-    world.run("decisions", "--json")
-
-    data = json.loads(capsys.readouterr().out)
-    assert data["log"] == str(log)
-    d = {e["id"]: e for e in data["decisions"]}
-    assert [e["id"] for e in data["decisions"]] == [
-        "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10"]  # log order
-    assert d_of(data, "D9")["by"] == "user (checking in at 12:49)"
-    assert d_of(data, "D9")["quote"] == "keep going"
-    assert d_of(data, "D10")["by"] == "user" and d_of(data, "D10")["who"] == "user"
-    assert d["D1"]["who"] == "user" and d["D1"]["quote"] == "Use the MCP tool, not a CLI"
-    assert d["D1"]["what"] == "Agent built orch_mcp.py." and d["D1"]["time"] == "2026-11-05 10:40"
-    assert d["D2"]["who"] == "agent" and d["D2"]["what"] == "question ids are random hex."
-    assert d["D2"]["why"] == "no counter file to lock"
-    assert d["D3"]["what"] == "poll herdr every 15 s. The gateway samples state for the activity strip."
-    assert d["D3"]["why"] == ""  # no "Why" or "because": nothing is a reason
-    assert d["D4"]["by"] == "orchestrator" and d["D4"]["time"] == "12:05"
-    assert d["D4"]["what"] == "sample every 30 s instead of D3."
-    assert d["D4"]["why"] == "15 s cost too much CPU" and d["D4"]["generation"] == 2
-    assert d["D5"]["who"] == "user" and d["D5"]["by"] == "the user (Alex)"
-    assert {k: d[k]["superseded_by"] for k in d if d[k]["superseded_by"]} == {
-        "D1": "D5", "D2": "D5", "D3": "D4"}
-    assert (d["D6"]["who"], d["D6"]["time"], d["D6"]["quote"]) == ("user", "2026-11-05 ~12:20",
-                                                                  "ship it today")
-    assert (d["D7"]["who"], d["D7"]["time"], d["D7"]["what"]) == ("agent", "2026-11-05 12:30 EET",
-                                                                  "shipped.")
-    assert (d["D8"]["by"], d["D8"]["what"]) == ("agent", "tagged v1.")
-
-
-# Real entries (an orchestrator's log, 2026-11-05) that the first parser got wrong; project, account,
-# machine and app names replaced.
-REAL = """\
-- **D5** 2026-11-05 11:05, agent: decision log onboarding = full log up to 30 KB, else index (first 160 chars of each entry) + latest 1-2 generations up to 60 KB. Ruled out keeping "read in full" (140-190K tokens per takeover) and model-written summaries (lossy, the reason the log exists).
-- **D25** 2026-11-05 12:15, user created Firebase project my-app-123 (owner owner@example.com) in the console. Agent registered Android app com.example.app (App ID 1:000000000000:android:0000) and saved google-services.json to ~/.config/orch/google-services.json (600, outside git). The earlier GCP-only project my-app (created by the agent, empty) is left in place; user not asked yet whether to delete it. Service account key + Firestore come with the push/relay task.
-- **D29** 2026-11-05 12:33, user: "it's okay" (to: keep the All page before the per-orchestrator pages, app opens on it when something needs him). Forwarded to ui to mark decided in DESIGN.md.
-- **D34** 2026-11-05 12:49, user: "1 ok as you reccomend": production deploy 'yes' from a notification opens the app's hold-to-confirm; staging stays one tap after unlock. Live Update on lock screen = progress only (agent default, user did not answer explicitly). Sent to ui and native.
-- **D36** 2026-11-05 13:20, user: "make sure to use main fully". So no early move to spare: backend task 3 part A = orch account --spill 1:98:2 (watchdog moves agents at idle once main 7d/5h >= 98%, fresh takeover from handoff preferred over --resume, immediate switch if a limit message is hit), installed + enabled on box1/box2 (not box3, different login); part B = cloud setup (FCM, Firestore eur3, anonymous auth, orch-push SA key in ~/.config/orch on 3 machines) + push sender/relay/pairing + docs/PUSH.md. Committed ui task 3 (82a743c: setup/pairing, settings, widgets + QS tile, light theme, N14 prod deploy opens app). ui task 4: spill-over UI, then APP-QA.
-- **D37** 2026-11-05 13:21, agent: at the 400K handoff threshold, stopped my background tasks (orch wait, the demo http.server on 127.0.0.1:8765) and relaunched emulator-5554 detached (setsid nohup, log ~/Android/emulator-OnePlus13R.log) because the takeover waits for background tasks and native depends on the emulator; told native. orch-serve branch is pushed but no PR is open for it yet (deliberately held until the app tests against the gateway). Handoff written to handoff.md in this lineage.
-"""
-
-
-def test_decisions_keep_log_order_and_take_only_explicit_reasons(world):
-    d = {e["id"]: e for e in world.orch.parse_decisions(REAL)}
-    assert [e["id"] for e in world.orch.parse_decisions(REAL)] == [
-        "D5", "D25", "D29", "D34", "D36", "D37"]
-    assert [d[k]["line"] for k in d] == [1, 2, 3, 4, 5, 6]
-    # D5: "the reason the log exists" is not a reason; "Ruled out ..." stays with the decision
-    assert d["D5"]["why"] == "" and d["D5"]["what"].endswith("(lossy, the reason the log exists).")
-    assert d["D5"]["what"].startswith("decision log onboarding = full log up to 30 KB")
-    # D25: no "user:" prefix, but the entry is the user's
-    assert (d["D25"]["who"], d["D25"]["by"], d["D25"]["why"]) == ("user", "user", "")
-    assert d["D25"]["what"].startswith("user created Firebase project my-app-123")
-    # D29, D34: after the quote, no ": " or "(" tying it to the quote
-    assert d["D29"]["quote"] == "it's okay"
-    assert d["D29"]["what"] == ("to: keep the All page before the per-orchestrator pages, app opens "
-                                "on it when something needs him. Forwarded to ui to mark decided in "
-                                "DESIGN.md.")
-    assert d["D34"]["quote"] == "1 ok as you reccomend"
-    assert d["D34"]["what"].startswith("production deploy 'yes' from a notification")
-    assert d["D34"]["what"].endswith("Sent to ui and native.") and d["D34"]["why"] == ""
-    # D36: the commit note at the end is not the reason
-    assert d["D36"]["quote"] == "make sure to use main fully" and d["D36"]["why"] == ""
-    assert d["D36"]["what"].startswith("So no early move to spare: backend task 3 part A")
-    assert d["D36"]["what"].endswith("ui task 4: spill-over UI, then APP-QA.")
-    # D37: the "because" clause is the reason; the rest of its sentence stays in `what`
-    assert d["D37"]["why"] == ("the takeover waits for background tasks and native depends on the "
-                               "emulator")
-    assert d["D37"]["what"] == (
-        "at the 400K handoff threshold, stopped my background tasks (orch wait, the demo http.server "
-        "on 127.0.0.1:8765) and relaunched emulator-5554 detached (setsid nohup, log "
-        "~/Android/emulator-OnePlus13R.log); told native. orch-serve branch is pushed but no PR is "
-        "open for it yet (deliberately held until the app tests against the gateway). Handoff "
-        "written to handoff.md in this lineage.")
-    for e in d.values():
-        assert e["by"] and (e["who"] == "user") == ("user" in e["by"] or "owner" in e["by"])
-        assert not e["what"].startswith((":", "("))
-
-
-def test_decisions_without_a_log(world):
-    with pytest.raises(SystemExit):
-        world.run("decisions", "--pane", "w9:p9")
 
 
 # --- accounts -------------------------------------------------------------------------------

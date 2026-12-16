@@ -11,7 +11,7 @@ if [ $# -eq 0 ]; then
   esac
 fi
 hooks=(hooks/context-handoff.py hooks/context-handoff-install.py hooks/orch.py hooks/orch_mcp.py
-       hooks/orch_usage.py hooks/orch_new.py hooks/orch_os.py hooks/orch_review.py)
+       hooks/orch_usage.py hooks/orch_os.py hooks/orch_review.py)
 units=(systemd/orch-watchdog.service systemd/orch-watchdog.timer)
 files=("${hooks[@]}" "${units[@]}" install.sh)
 skills=(orchestrate worker)
@@ -26,12 +26,12 @@ if [ $# -eq 0 ]; then
   done
   chmod +x ~/.claude/hooks/orch.py ~/.claude/hooks/orch_mcp.py
   ln -sfn ~/.claude/hooks/orch.py ~/.local/bin/orch
-  # The phone app's gateway, which earlier versions installed, is gone (2026-12-16).
+  # What earlier versions installed for the phone app is gone (2026-12-16).
   if [ -e ~/.config/systemd/user/orch-serve.service ]; then
     systemctl --user disable --now orch-serve.service || true
     rm -f ~/.config/systemd/user/orch-serve.service
   fi
-  rm -f ~/.claude/hooks/orch_serve.py ~/.claude/hooks/orch_push.py
+  rm -f ~/.claude/hooks/orch_serve.py ~/.claude/hooks/orch_push.py ~/.claude/hooks/orch_new.py
   cp "${units[@]}" ~/.config/systemd/user/
   python3 ~/.claude/hooks/context-handoff-install.py
   # The orch MCP server, at user scope in every account (claude-acc N keeps its own config).

@@ -46,7 +46,8 @@ Read the file for a stage when you reach it:
   then the diff), judge it, hand out the next task or park the worker, and arm the wait again.
 - A worker's "done" is a claim. Accept it only with the command it ran and the result. Code with no test evidence goes
   back.
-- Answer workers yourself. Send the user decisions only, batched in one `orch ask`, and keep the rest going.
+- Answer workers yourself. Send the user decisions only, batched in one `orch ask`, and keep the rest going. When the
+  user answers in the chat, close the question: `orch answer <id> "<their words>"` (`orch status` lists the open ones).
 - Keep a queue with one briefed task ready per worker. One spec agent can be a feature ahead of the implementers.
 - Keep `.agents/HANDOFF.md` true: goal, stage of every feature, owners, next steps. Replace stale lines.
 - End every working turn with the orch `report` tool, then a short status.
