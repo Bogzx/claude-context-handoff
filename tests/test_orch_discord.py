@@ -713,6 +713,19 @@ def test_an_old_answer_still_counts_after_an_outage(box, discord, reply):  # AC7
     assert len(box.prompts()) == 1 and "main" in box.prompts()[0][1]
 
 
+@pytest.mark.parametrize("wait", [10, 120], ids=["at once", "later"])
+def test_a_question_whose_message_is_unknown_is_still_answered(box, discord, thread, wait):  # AC7
+    """Discord took it, but its reply to the bot got lost."""
+    ask(box, discord, thread, "--option", "Merge", "--option", "Wait")
+    path = box.root / "discord.json"
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), questions={})))
+    discord.say(thread, "2")
+    box.t += wait
+    box.poll()
+    assert box.questions()[0]["answer"] == "Wait" and len(box.prompts()) == 1
+    assert len([m for m in discord.sent(thread) if "Merge PR #4?" in m["content"]]) == 1
+
+
 @pytest.mark.parametrize("where", ["a thread", "the channel"])
 def test_status_can_be_the_answer_to_a_question(box, discord, thread, where):  # AC7
     if where == "a thread":
@@ -1132,15 +1145,19 @@ def test_the_answer_of_a_turn_with_a_lot_of_output_comes_back(box, discord, thre
 def test_the_transcript_of_another_accounts_folder_is_found(box, discord, thread,
                                                             monkeypatch):  # AC15
     """On Windows each account has its own projects folder."""
+    monkeypatch.setattr(box.orch.orch_os, "account_dir", lambda account: box.home / f".claude-{account}")
+    box.turn_end(BOSS, "before")
+    status = box.root / "agents" / "w1-p0.json"
+    status.write_text(json.dumps(dict(json.loads(status.read_text()), account="2")))
     before = asked_and_read(box, discord, thread)
     own = box.home / ".claude-2" / "projects"
     own.parent.mkdir()
     (box.home / ".claude" / "projects").rename(own)
-    monkeypatch.setattr(box.orch.orch_os, "account_dir", lambda account: box.home / f".claude-{account}")
+    with open(next(own.glob("*/*.jsonl")), "a") as f:
+        f.write(json.dumps(says("Three of five.")) + "\n")
     box.t += MINUTE
-    box.turn_end(BOSS, "Three of five.")
-    status = box.root / "agents" / "w1-p0.json"
-    status.write_text(json.dumps(dict(json.loads(status.read_text()), account="2")))
+    box.turn_end(BOSS, "I read the handoff.", session="the-next-one")  # on account 3 by now
+    status.write_text(json.dumps(dict(json.loads(status.read_text()), account="3")))
     box.poll()
     assert [m["content"] for m in discord.sent(thread)[before:]] == ["Three of five."]
 

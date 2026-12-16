@@ -328,9 +328,10 @@ def answered(qid):
     return not q or bool(q.get("answered"))
 
 
-def open_questions(state, where):
-    return [qid for qid, e in state["questions"].items()
-            if e["channel"] == where and not answered(qid)]
+def open_questions(key):
+    """Of the run, also those whose message the state doesn't know."""
+    return [q["id"] for q in (current(key) or {}).get("questions") or []
+            if q.get("id") and not q.get("answered")]
 
 
 def reply_entry(base, text, **extra):
@@ -389,7 +390,7 @@ def entries_for(cfg, m, tid, key, channel, state):
     if text.lower() == "status":
         return [reply_entry(base, "", status=key)]
     if re.fullmatch(r"\d+", text):
-        opened = open_questions(state, tid)
+        opened = open_questions(key)
         if len(opened) == 1:
             return [answer_entry(base, opened[0], text)]
         return [reply_entry(base, "Open questions, reply to the one you mean:\n" + "\n".join(
@@ -512,7 +513,8 @@ def deliver(cfg, entry, ags, blocked):
     if (ags.get(pane) or {}).get("agent_status") not in PROMPTABLE or orch.at_dialog(pane):
         return wait(cfg, entry, blocked)
     session = ((ags.get(pane) or {}).get("agent_session") or {}).get("value")
-    path = transcript(session, pane)
+    account = orch.status_of(pane).get("account")
+    path = transcript(session, account)
     offset = path.stat().st_size if path else 0  # the turn comes after this
     change_entry(uid, state="delivering")
     if entry["kind"] == "answer":
@@ -528,17 +530,16 @@ def deliver(cfg, entry, ags, blocked):
         return wait(cfg, entry, blocked)
     mark = dict(entry, mark=CHECK if entry["kind"] == "answer" else EYES)
     change_entry(uid, state="done" if entry["kind"] == "answer" else "sent", mark=mark["mark"],
-                 at=orch.now(), session=session, offset=offset)
+                 at=orch.now(), session=session, account=account, offset=offset)
     put_mark(cfg, mark)
 
 
-def transcript(session, pane):
+def transcript(session, account):
     """The session's transcript, or None. On Windows each account has its own projects folder."""
     if not session:
         return None
-    account = orch.status_of(pane).get("account") or "1"
     return orch.transcript_path(session) or next(
-        (orch_os.account_dir(account) / "projects").glob(f"*/{session}.jsonl"), None)
+        (orch_os.account_dir(account or "1") / "projects").glob(f"*/{session}.jsonl"), None)
 
 
 def starts_turn(record):
@@ -553,7 +554,7 @@ def starts_turn(record):
 def turn_of(entry):
     """(when it began, its last text, whether another one followed) for the turn that took the
     message in, or None. A queue-operation record only means that the message waits."""
-    path, began, text = transcript(entry.get("session"), entry["pane"]), None, ""
+    path, began, text = transcript(entry.get("session"), entry.get("account")), None, ""
     if not path:
         return None
     with open(path, "rb") as f:
@@ -680,10 +681,10 @@ def poll(cfg):
         sources = [(e["id"], key, False) for key, e in read()["threads"].items()]
         if runs or outside:
             sources.append((cfg["channel"], None, True))
+        for run in runs.values():  # first: what is read next can be their answer
+            attempt(errors, resend, cfg, run)
         for tid, key, channel in sources:
             attempt(errors, read_source, cfg, tid, key, channel, key not in runs)
-        for run in runs.values():
-            attempt(errors, resend, cfg, run)
         settle(cfg, runs, errors)
         state = read()
         for key, e in state["threads"].items():

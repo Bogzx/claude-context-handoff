@@ -44,7 +44,8 @@ Answering
 - AC11. If the agent can't be prompted now (a dialog, the agents view), the message is tried again at the next looks, and
   the owner is told once that it waits.
 - AC12. Each message is handled once, also after a crash or a restart. If a crash leaves it open whether an agent got a
-  message, it isn't sent again, and the owner is told to check.
+  message, it isn't sent again, and the owner is told to check. A reply of the bot can come twice if the machine stops
+  right after posting it and is down for longer than the few minutes Discord remembers a `nonce`.
 
 Asking about the orchestrators
 - AC13. `status` in the channel: each machine answers with its active runs: name, state, time left, workers by state, open
