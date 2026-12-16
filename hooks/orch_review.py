@@ -100,7 +100,7 @@ def codex_command(work, model, prompt):
 
 
 def is_finding(f):
-    return (isinstance(f, dict) and type(f.get("line")) is int
+    return (isinstance(f, dict) and set(f) == set(FINDING) and type(f.get("line")) is int
             and all(isinstance(f.get(k), str) for k in ("severity", "file", "problem", "scenario"))
             and f["severity"] in SEVERITIES)
 
@@ -111,9 +111,11 @@ def parse(text):
         data = json.loads(text) if isinstance(text, str) else text
     except ValueError:
         return None
-    if not isinstance(data, dict) or data.get("verdict") not in ("approve", "changes"):
+    if not isinstance(data, dict) or set(data) != {"verdict", "findings"}:
         return None
-    findings = data.get("findings")
+    if data["verdict"] not in ("approve", "changes"):
+        return None
+    findings = data["findings"]
     if not isinstance(findings, list) or not all(map(is_finding, findings)):
         return None
     # The verdict follows from the findings, whatever the reviewer wrote next to them.

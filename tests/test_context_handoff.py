@@ -574,8 +574,10 @@ def test_takeover_of_a_large_log_reads_the_list_in_force_and_the_last_generation
 def test_the_takeover_of_a_large_log_from_before_the_list_builds_the_list(hook, tmp_path):
     tmp_path = tmp_path / "My Project"  # the command has to survive a space in the path
     tmp_path.mkdir()
-    (tmp_path / "decisions.md").write_text("# Log\n## Generation 1\n- D1 " + "x" * 40_000
+    (tmp_path / "decisions.md").write_text("# Log\n## Generation 1\n-\tD1 " + "x" * 40_000
                                            + "\n## Generation 2: t\n- D2 b\n## Generation 3: t\n")
+
+    (tmp_path / hook.IN_FORCE).write_text("# Decisions in force\n")  # a title is no list
 
     reading = hook.log_reading(tmp_path)
 
@@ -583,7 +585,7 @@ def test_the_takeover_of_a_large_log_from_before_the_list_builds_the_list(hook, 
     # D1 binds, and only the old part has it: the new agent sees every entry's first line once
     command = reading.split("`")[1]
     out = subprocess.run(command, shell=True, capture_output=True, text=True, check=True).stdout
-    assert [x[:6] for x in out.splitlines()] == ["- D1 x", "- D2 b"]
+    assert [x[:6] for x in out.splitlines()] == ["-\tD1 x", "- D2 b"]
     assert max(len(x) for x in out.splitlines()) <= 200
     assert f"fill {tmp_path / hook.IN_FORCE}" in reading
 

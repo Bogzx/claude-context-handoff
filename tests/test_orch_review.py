@@ -104,6 +104,7 @@ def test_agy_reviews_the_branch_on_neon_from_a_clone_without_the_env_file(world,
                                                   "line": "unknown", "problem": {},
                                                   "scenario": []}]}),
     agy_says({"verdict": "approve", "findings": [dict(MUST, severity=["must"])]}),
+    agy_says(dict(APPROVE, error="Review not completed")),
     agy_says({"verdict": "approve", "findings": [{"severity": "must"}]})])
 def test_an_answer_that_is_no_review_goes_to_codex(world, capsys, answer):
     world.stub("agy", answer, err="no output produced")
