@@ -20,6 +20,9 @@ at every turn end (background tasks still running, last message). From those two
                   when it is next idle (the watchdog does it) or at its next handoff.
   orch usage      account windows from the statusline and tokens per agent (orch_usage.py).
   orch review     a read-only review of a branch by another provider's model (orch_review.py).
+  orch discord    alerts to a Discord thread per run and the owner's answers from it
+                  (orch_discord.py): `poll` runs every 30 seconds from a timer, `check` names
+                  what is missing in the setup.
 
 Agents report at turn end through the orch MCP server (orch_mcp.py), into
 ~/.claude/handoffs/agents/<pane>.json next to the Stop hook's status.
@@ -338,6 +341,8 @@ def emit(kind, title, body, pane=None, push=False, **extra):
                            check=False)
         except (OSError, subprocess.SubprocessError):
             pass
+    import orch_discord
+    orch_discord.notify(event)
 
 
 # --- runs -------------------------------------------------------------------------------
@@ -1702,6 +1707,11 @@ def cmd_review(args):
     return orch_review.main(args)
 
 
+def cmd_discord(args):
+    import orch_discord
+    return orch_discord.main(args)
+
+
 def cmd_notify(args):
     emit("test", args.title, args.body, push=True)
     return 0
@@ -1824,6 +1834,13 @@ def main(argv=None):
                                        "`agy models` lists the others")
     rv.add_argument("--out", help="write the report (JSON) here instead of printing it")
     rv.set_defaults(func=cmd_review)
+
+    dc = sub.add_parser("discord", help="alerts and answers through Discord")
+    dc.add_argument("action", choices=["poll", "check", "send"],
+                    help="poll: the timer's look at the channel; check: what is missing in the "
+                         "setup; send: what a detached alert runs (internal)")
+    dc.add_argument("event", nargs="?", help="send: the event, as JSON")
+    dc.set_defaults(func=cmd_discord)
 
     n = sub.add_parser("notify", help="send a test alert through the notify command")
     n.add_argument("title")

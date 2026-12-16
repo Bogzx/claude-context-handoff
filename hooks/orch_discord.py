@@ -1,0 +1,627 @@
+"""orch discord: the owner's alerts in Discord, and the owner's answers from it. Standard library
+only, over Discord's REST API (the Message Content intent lets the bot read the owner's text).
+
+It is on when ORCH_DISCORD_TOKEN, ORCH_DISCORD_USER (the owner's user id) and ORCH_DISCORD_CHANNEL
+are in ~/.config/orch/.env, and does nothing without them. Every run of this machine gets a thread
+in the channel: its questions and problems go there, and what the owner writes there goes to that
+run's orchestrator. `status` in the channel or a thread is answered from orch's own files.
+
+  notify(event)    called by both emit functions: starts `orch discord send` as a detached process
+                   for an event that is sent, so Discord can never hold up the command that alerts.
+  send(cfg, event) posts it in the run's thread (the channel, outside a run).
+  poll(cfg)        every 30 seconds from a timer, one at a time: opens the threads, reads what the
+                   owner wrote, delivers it at most once, sends the replies and closes the threads
+                   of ended runs. With no active run and no open question it asks Discord nothing.
+  check()          what is missing in the setup, by name.
+
+~/.claude/handoffs/discord.json holds the threads, the messages sent for questions, what waits
+for an agent and the last message read per thread. Every change to it is read, made and saved
+under discord.json.lock; the lock is held across no request but the one that opens a thread.
+Python 3.8 compatible.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime
+from http.client import HTTPException
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import orch
+import orch_os
+
+ROOT = orch.ROOT
+STATE = ROOT / "discord.json"
+API = "https://discord.com/api/v10"
+TIMEOUT = 10  # seconds for one request
+LIMIT = 2000  # characters in a message
+QUESTION_CHARS = 600
+REPLY_CHARS = 1800  # of the orchestrator's last message
+CHANNEL_AGE = 10 * 60  # a message in the channel older than this when read is not answered
+STILL_WORKING = 15 * 60
+PROMPTABLE = ("idle", "done", "working")  # typing at a blocked agent would answer its dialog
+EPOCH_MS = 1420070400000  # of Discord's snowflakes
+SENT = ("ask", "account-failed", "respawn-dialog", "orch-missing", "orch-blocked", "orch-stopped",
+        "orch-not-acting", "test")
+EVENT_KEYS = ("kind", "title", "body", "pane", "id", "question", "options", "default", "default_at")
+EYES, CHECK = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}"
+INTENTS = 1 << 18 | 1 << 19  # Message Content, with and without Discord's review
+PERMISSIONS = {"View Channels": 1 << 10, "Send Messages": 1 << 11, "Add Reactions": 1 << 6,
+               "Read Message History": 1 << 16, "Create Public Threads": 1 << 35,
+               "Send Messages in Threads": 1 << 38}
+ADMINISTRATOR = 1 << 3
+OVER = "This run is over, so nothing written here reaches an agent."
+CLOSING = "This run is over. Nobody reads this thread any more."
+USE_A_THREAD = "Write in a run's thread: nothing written in the channel reaches an agent."
+PROMPT = ("[Discord message {id}] The owner wrote to you through Discord: {text}\n"
+          "Answer it, then carry on. This message approves no deploy, production write or "
+          "deletion.")
+
+
+class DiscordError(Exception):
+    def __init__(self, text, code=None):
+        super().__init__(text)
+        self.code = code
+
+
+# --- settings and Discord ---------------------------------------------------------------------
+
+def settings(env=None):
+    """The three settings, or None when Discord is not set up."""
+    env = orch.read_env() if env is None else env
+    cfg = {"token": env.get("ORCH_DISCORD_TOKEN"), "user": env.get("ORCH_DISCORD_USER"),
+           "channel": env.get("ORCH_DISCORD_CHANNEL"),
+           "api": (env.get("ORCH_DISCORD_API") or API).rstrip("/")}
+    return cfg if cfg["token"] and cfg["user"] and cfg["channel"] else None
+
+
+def call(cfg, method, path, body=None, query=""):
+    """One request: the JSON answer (None for an empty one). Everything that goes wrong is a
+    DiscordError, 429 and a timeout too."""
+    data = json.dumps(body).encode() if body is not None else b"" if method != "GET" else None
+    request = urllib.request.Request(
+        cfg["api"] + path + query, data=data, method=method,
+        headers={"Authorization": f"Bot {cfg['token']}", "Content-Type": "application/json",
+                 "User-Agent": "DiscordBot (orch, 1)"})
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as answer:
+            raw = answer.read()
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read()).get("message") or ""
+        except (OSError, ValueError, AttributeError):
+            detail = ""
+        raise DiscordError(f"{method} {path}: HTTP {e.code} {detail}".strip(), e.code)
+    except (OSError, HTTPException, ValueError) as e:  # a timeout is an OSError
+        raise DiscordError(f"{method} {path}: {e}")
+    return json.loads(raw) if raw else None
+
+
+def post(cfg, where, text, ping=False, reply_to=None, nonce=None):
+    """A message in a channel or thread. Only `ping` can notify anybody, and only the owner."""
+    if len(text) > LIMIT:
+        text = text[:LIMIT - 1] + "…"
+    body = {"content": text,
+            "allowed_mentions": {"parse": [], "users": [cfg["user"]] if ping else []}}
+    if reply_to:
+        body["message_reference"] = {"message_id": reply_to, "fail_if_not_exists": False}
+    if nonce:  # Discord drops a second message with it
+        body.update(nonce=str(nonce), enforce_nonce=True)
+    return call(cfg, "POST", f"/channels/{where}/messages", body)
+
+
+def react(cfg, where, mid, emoji):
+    call(cfg, "PUT", f"/channels/{where}/messages/{mid}/reactions/{quote(emoji, safe='')}/@me")
+
+
+def snowflake(ts):
+    """The smallest message id there can be at this time."""
+    return str(max(int(ts * 1000) - EPOCH_MS, 0) << 22)
+
+
+def failed(cfg, error, pane=None):
+    orch.emit("discord-failed", "Discord failed", str(error).replace(cfg["token"], "***"), pane)
+
+
+# --- the state --------------------------------------------------------------------------------
+
+def read():
+    state = orch.load(STATE)
+    for key in ("threads", "questions", "seen"):
+        state.setdefault(key, {})
+    state.setdefault("inbox", [])
+    return state
+
+
+@contextmanager
+def locked():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(STATE.with_name("discord.json.lock"), "a") as f:
+        orch_os.lock(f)
+        yield
+
+
+def update(change):
+    """Read the state, `change` it and save it, all under the lock; returns what change returns."""
+    with locked():
+        state = read()
+        out = change(state)
+        orch.save(STATE, state)
+        return out
+
+
+def change_entry(uid, **fields):
+    def apply(state):
+        for entry in state["inbox"]:
+            if entry["id"] == uid:
+                entry.update(fields)
+    update(apply)
+
+
+def drop_entry(uid):
+    update(lambda s: s.update(inbox=[e for e in s["inbox"] if e["id"] != uid]))
+
+
+def run_key(run):
+    return f"{run['orchestrator']}@{run['created']}"
+
+
+def thread_name(cfg, run):
+    project = os.path.basename((run.get("cwd") or "").rstrip("/")) or run["orchestrator"]
+    goal = " ".join((run.get("goal") or "").split())
+    name = " / ".join([project, cfg["machine"]] + ([goal] if goal else []))
+    return name if len(name) <= 100 else name[:99] + "…"
+
+
+def thread_of(cfg, run):
+    """The id of the run's thread. A thread that doesn't exist yet is opened with the lock held,
+    so two alerts at once open one."""
+    key = run_key(run)
+    with locked():
+        state = read()
+        if key not in state["threads"]:
+            made = call(cfg, "POST", f"/channels/{cfg['channel']}/threads",
+                        {"name": thread_name(cfg, run), "type": 11, "auto_archive_duration": 10080})
+            state["threads"][key] = {"id": made["id"], "pane": run["orchestrator"]}
+            state["seen"][made["id"]] = made["id"]
+            orch.save(STATE, state)
+        return state["threads"][key]["id"]
+
+
+# --- sending ----------------------------------------------------------------------------------
+
+def notify(event):
+    """Called when an alert is pushed: for one that goes to Discord, start its send as a process
+    of its own and go on."""
+    if not (event["kind"] in SENT or event["kind"] == "respawn-failed" and event.get("final")):
+        return
+    if not settings():
+        return
+    slim = {k: event.get(k) for k in EVENT_KEYS}
+    slim["body"] = (slim["body"] or "")[:1500]
+    slim["question"] = (slim["question"] or "")[:QUESTION_CHARS]
+    command = [sys.executable, str(Path(__file__).resolve().parent / "orch.py"), "discord", "send",
+               json.dumps(slim)]
+    try:
+        orch_os.spawn_detached(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def question_text(event):
+    lines = [event["title"], event.get("question") or event["body"]]
+    for number, option in enumerate(event.get("options") or [], 1):
+        danger = option.get("danger") or "none"
+        lines.append(f"{number}. {option['label']}" + (f" [{danger}]" if danger != "none" else ""))
+    if event.get("default"):
+        lines.append(f"Goes to {event['default']} at {orch.clock(event['default_at'])} unless "
+                     "you answer.")
+    lines.append("Reply to this message to answer it. From a shell: "
+                 f'orch answer {event["id"]} "<answer>"')
+    return "\n".join(lines)
+
+
+def alert_text(cfg, event):
+    where = cfg["machine"] + (f", {event['pane']}" if event.get("pane") else "")
+    head = f"{event['title']} ({where})\n"
+    return head + event["body"][:LIMIT - len(head) - 30]
+
+
+def send(cfg, event):
+    """Post an alert, in its run's thread. A question's message is kept to match the replies."""
+    run = orch.run_of(event["pane"])[0] if event.get("pane") else None
+    where = thread_of(cfg, run) if run else cfg["channel"]
+    text = question_text(event) if event["kind"] == "ask" else alert_text(cfg, event)
+    sent = post(cfg, where, f"<@{cfg['user']}> " + text, ping=True)
+    if event["kind"] == "ask":
+        update(lambda s: s["questions"].update({event["id"]: {"channel": where,
+                                                              "message": sent["id"]}}))
+
+
+# --- what the owner wrote ---------------------------------------------------------------------
+
+def answered(qid):
+    _, q = orch.find_question(qid)
+    return not q or bool(q.get("answered"))
+
+
+def open_questions(state, where):
+    return [qid for qid, e in state["questions"].items()
+            if e["channel"] == where and not answered(qid)]
+
+
+def reply_entry(base, text, **extra):
+    return dict(base, kind="reply", text=text, **extra)
+
+
+def answer_entry(base, qid, text):
+    """What becomes of the owner's text on question qid: a reply that refuses it, or the answer
+    to deliver."""
+    run, q = orch.find_question(qid)
+    if not q or q.get("answered"):
+        return reply_entry(base, f"{qid} is closed: " + (
+            f"it was answered {q['answer']!r}." if q else "there is no such question."))
+    options = q.get("options") or []
+    labels = [o["label"] for o in options]
+    if options and re.fullmatch(r"\d+", text):
+        number = int(text)
+        if not 1 <= number <= len(options):
+            return reply_entry(base, f"There is no option {number}: " + ", ".join(
+                f"{n}. {label}" for n, label in enumerate(labels, 1)))
+        picked = options[number - 1]
+        if picked["danger"] != "none":
+            return reply_entry(base, f"{picked['label']} is a {picked['danger']} option: type "
+                                     f"{picked['label']} in full to pick it.")
+        text = picked["label"]
+    elif options and not any(text.lower() == label.strip().lower() for label in labels):
+        risky = [o["label"] for o in options if o["danger"] != "none"]
+        text += f" (no approval of {', '.join(risky)})" if risky else ""
+    else:
+        text = next((label for label in labels if text.lower() == label.strip().lower()), text)
+    return dict(base, kind="answer", qid=qid, text=text, state="waiting",
+                pane=q.get("pane") or (run or {}).get("orchestrator"))
+
+
+def entries_for(cfg, m, tid, key, channel, state):
+    """What to do about a message found in a thread (of run `key`, or None: it ended) or in the
+    channel."""
+    text = (m.get("content") or "").strip()
+    if m["author"]["id"] != cfg["user"] or m.get("type") not in (0, 19) or not text:
+        return []
+    base = {"id": m["id"], "where": tid}
+    if channel and text.lower() == "status":
+        return [reply_entry(base, "", status="*")]
+    ref = (m.get("message_reference") or {}).get("message_id")
+    qid = next((q for q, e in state["questions"].items()
+                if ref and e["message"] == ref and e["channel"] == tid), None)
+    if channel and qid:
+        return [answer_entry(base, qid, text)]
+    if channel:  # a reply to another machine's question is its to answer
+        return [] if ref else [reply_entry(base, USE_A_THREAD, nonce=m["id"])]
+    if key is None:
+        return [reply_entry(base, OVER)]
+    if text.lower() == "status":
+        return [reply_entry(base, "", status=key)]
+    if qid:
+        return [answer_entry(base, qid, text)]
+    if re.fullmatch(r"\d+", text):
+        opened = open_questions(state, tid)
+        if len(opened) == 1:
+            return [answer_entry(base, opened[0], text)]
+        return [reply_entry(base, "Open questions, reply to the one you mean:\n" + "\n".join(
+            f"- {orch.first_line(orch.find_question(q)[1]['text'], 100)}" for q in opened)
+            if opened else "No question is open here.")]
+    return [dict(base, kind="message", pane=state["threads"][key]["pane"], state="waiting",
+                 text=PROMPT.format(id=m["id"], text=text))]
+
+
+def read_source(cfg, tid, key, channel):
+    """Take in what the owner wrote since the last look: the cursor moves in the same save that
+    adds what there is to do, so a message is taken in once."""
+    after = read()["seen"].get(tid) or tid
+    if channel:
+        after = str(max(int(after), int(snowflake(orch.now() - CHANNEL_AGE))))
+    while True:
+        page = call(cfg, "GET", f"/channels/{tid}/messages", query=f"?after={after}&limit=100")
+        page = sorted(page or [], key=lambda m: int(m["id"]))
+        if not page:
+            return
+        state = read()
+        found = [e for m in page for e in entries_for(cfg, m, tid, key, channel, state)]
+
+        def take(s, found=found, last=page[-1]["id"]):
+            s["inbox"].extend(found)
+            s["seen"][tid] = last
+        update(take)
+        after = page[-1]["id"]
+        if len(page) < 100:
+            return
+
+
+# --- what the orchestrators are doing ---------------------------------------------------------
+
+def chunks(text, size=1900):
+    out, cur = [], ""
+    for line in text.split("\n"):
+        line = line[:size]
+        if cur and len(cur) + len(line) + 1 > size:
+            out.append(cur)
+            cur = line
+        else:
+            cur = cur + "\n" + line if cur else line
+    return out + [cur] if cur else out
+
+
+def status_text(cfg, run, ags, detail):
+    """One run from orch's files and herdr's list: nothing is asked of any agent."""
+    at, pane = orch.now(), run["orchestrator"]
+    agent = ags.get(pane)
+    views = [orch.view(p, ags.get(p), run, at) for p in run.get("workers") or {}]
+    states = [orch.stopped_state(v) or v["state"] for v in views]
+    lines = [f"{cfg['machine']} / {orch.lead_name(pane, run, agent)}: "
+             f"{(agent or {}).get('agent_status', 'missing')}, {orch.ago(run['until'] - at)} left"]
+    if run.get("goal"):
+        lines.append("goal: " + orch.first_line(run["goal"], 100))
+    if detail:
+        lines += [f"  {v['pane']} {v['label']}: {state}" for v, state in zip(views, states)]
+    else:
+        counts = {s: states.count(s) for s in sorted(set(states))}
+        lines.append("workers: " + (", ".join(f"{n} {s}" for s, n in counts.items()) or "none"))
+    lines += [f"open: {orch.first_line(q['text'], 100)} ({q['id']})"
+              for q in run.get("questions") or [] if not q.get("answered")]
+    summary = (orch.status_of(pane).get("report") or {}).get("summary")
+    return "\n".join(lines + ([f"last report: {orch.first_line(summary, 160)}"] if summary else []))
+
+
+def status_for(cfg, key):
+    """The status the owner asked for: a run's, or (key "*") every active run of this machine."""
+    ags = orch.agents() or {}
+    runs = [r for r in orch.all_runs() if orch.active(r) and key in ("*", run_key(r))]
+    if not runs:
+        return f"{cfg['machine']}: no active run."
+    return "\n\n".join(status_text(cfg, r, ags, key != "*") for r in runs)
+
+
+# --- delivering -------------------------------------------------------------------------------
+
+def put_mark(cfg, entry):
+    react(cfg, entry["where"], entry["id"], entry["mark"])
+    change_entry(entry["id"], mark=None)
+
+
+def wait(cfg, entry, blocked):
+    """The agent can't be prompted now: the message is tried again at the next look. The owner is
+    told once."""
+    blocked.add(entry["pane"])
+    if not entry.get("told"):
+        post(cfg, entry["where"], f"{entry['pane']} can't be prompted now (it may be at a dialog "
+             "or gone). Your message waits and is tried again at the next look.",
+             reply_to=entry["id"])
+        change_entry(entry["id"], told=True)
+
+
+def deliver(cfg, entry, ags, blocked):
+    """Prompt the agent. `delivering` is saved before, so a crash in between is never repeated."""
+    uid, pane = entry["id"], entry["pane"]
+    if pane in blocked:
+        return
+    if entry["kind"] == "answer" and answered(entry["qid"]):
+        _, q = orch.find_question(entry["qid"])
+        post(cfg, entry["where"], f"{entry['qid']} is closed: it was answered "
+             f"{(q or {}).get('answer')!r}.", reply_to=uid)
+        return drop_entry(uid)
+    if (ags.get(pane) or {}).get("agent_status") not in PROMPTABLE:
+        return wait(cfg, entry, blocked)
+    change_entry(uid, state="delivering")
+    if entry["kind"] == "answer":
+        try:
+            orch.answer(entry["qid"], entry["text"])
+            sent = True
+        except orch.Refused:  # the prompt failed: nothing was recorded
+            sent = False
+    else:
+        sent = orch.prompt(pane, entry["text"])
+    if not sent:
+        change_entry(uid, state="waiting")
+        return wait(cfg, entry, blocked)
+    session = ((ags.get(pane) or {}).get("agent_session") or {}).get("value")
+    mark = dict(entry, mark=CHECK if entry["kind"] == "answer" else EYES)
+    change_entry(uid, state="done" if entry["kind"] == "answer" else "sent", mark=mark["mark"],
+                 at=orch.now(), session=session)
+    put_mark(cfg, mark)
+
+
+def turn_began(entry):
+    """When the session's transcript shows the message as a turn, else None. A queue-operation
+    entry only means that it waits."""
+    path = orch.transcript_path(entry.get("session"))
+    for record in orch.tail_records(path, 1 << 20) if path else []:
+        queued = (record.get("attachment") or {}).get("type") == "queued_command"
+        if (record.get("type") == "user" or queued) and f"Discord message {entry['id']}" in (
+                json.dumps(record)):
+            return datetime.fromisoformat(
+                record["timestamp"].replace("Z", "+00:00")).timestamp()
+    return None
+
+
+def track(cfg, entry):
+    """The orchestrator's last message of the turn that handled the message comes back."""
+    began = turn_began(entry)
+    status = orch.status_of(entry["pane"])
+    if began and status.get("event") == "Stop" and (status.get("time") or 0) > began:
+        post(cfg, entry["where"], (status.get("last") or "(no message)")[:REPLY_CHARS],
+             reply_to=entry["id"])
+        change_entry(entry["id"], state="done")
+    elif not entry.get("long") and orch.now() - entry["at"] >= STILL_WORKING:
+        post(cfg, entry["where"], f"{entry['pane']} is still working on it.", reply_to=entry["id"])
+        change_entry(entry["id"], long=True)
+
+
+def handle(cfg, entry, ags, blocked):
+    uid = entry["id"]
+    if entry["kind"] == "reply":
+        text = status_for(cfg, entry["status"]) if "status" in entry else entry["text"]
+        for n, part in enumerate(chunks(text)):
+            post(cfg, entry["where"], part, reply_to=uid if n == 0 else None,
+                 nonce=entry.get("nonce"))
+        return drop_entry(uid)
+    if entry.get("mark"):
+        put_mark(cfg, entry)
+    if entry["state"] == "delivering":  # a crash left it open whether the agent got it
+        post(cfg, entry["where"], f"I can't tell whether this reached {entry['pane']}. It will "
+             "not be sent again: check the pane.", reply_to=uid)
+        change_entry(uid, state="done")
+    elif entry["state"] == "waiting":
+        deliver(cfg, entry, ags, blocked)
+    elif entry["state"] == "sent":
+        track(cfg, entry)
+
+
+# --- the poll ---------------------------------------------------------------------------------
+
+def attempt(errors, function, *args):
+    try:
+        return function(*args)
+    except DiscordError as e:
+        errors.append(e)
+    return None
+
+
+def settle(cfg, runs, errors):
+    """Do what the messages call for, in their order."""
+    state = read()
+    ended = {e["id"] for key, e in state["threads"].items() if key not in runs}
+    ags, blocked = orch.agents() or {}, set()
+    for entry in state["inbox"]:
+        if entry["kind"] != "reply" and entry["where"] in ended:
+            drop_entry(entry["id"])  # nobody reads an ended run's thread
+        else:
+            attempt(errors, handle, cfg, entry, ags, blocked)
+    update(lambda s: s.update(inbox=[e for e in s["inbox"]
+                                     if e["kind"] == "reply" or e["state"] != "done"
+                                     or e.get("mark")]))
+
+
+def close(cfg, key, tid):
+    post(cfg, tid, CLOSING, nonce=tid)
+    call(cfg, "PATCH", f"/channels/{tid}", {"archived": True})
+
+    def forget(s):
+        s["threads"].pop(key, None)
+        s["seen"].pop(tid, None)
+        s["questions"] = {q: e for q, e in s["questions"].items() if e["channel"] != tid}
+        s["inbox"] = [e for e in s["inbox"] if e["where"] != tid]
+    update(forget)
+
+
+def report(cfg, errors):
+    """One discord-failed event for a failure that goes on, until it works again."""
+    was = read().get("failing")
+    if bool(errors) != bool(was):
+        update(lambda s: s.update(failing=bool(errors)))
+    if errors and not was:
+        failed(cfg, errors[0])
+
+
+def poll(cfg):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "discord.lock", "a") as lock:
+        if not orch_os.try_lock(lock):
+            return 0  # the one before is still looking
+        runs = {run_key(r): r for r in orch.all_runs() if orch.active(r)}
+        state = read()
+        outside = [q for q, e in state["questions"].items()
+                   if e["channel"] == cfg["channel"] and not answered(q)]
+        if not (runs or state["threads"] or outside):
+            return 0
+        errors = []
+        for key, run in runs.items():
+            if key not in state["threads"]:
+                attempt(errors, thread_of, cfg, run)
+        sources = [(e["id"], key, False) for key, e in read()["threads"].items()]
+        if runs or outside:
+            sources.append((cfg["channel"], None, True))
+        for tid, key, channel in sources:
+            attempt(errors, read_source, cfg, tid, key if key in runs else None, channel)
+        settle(cfg, runs, errors)
+        state = read()
+        for key, e in state["threads"].items():
+            if key not in runs and not any(x["where"] == e["id"] for x in state["inbox"]):
+                attempt(errors, close, cfg, key, e["id"])
+        report(cfg, errors)
+    return 0
+
+
+# --- the setup --------------------------------------------------------------------------------
+
+def check(env=None):
+    """Print what works and what is missing, by name; 0 when all is well."""
+    env = orch.read_env() if env is None else env
+    names = ("ORCH_DISCORD_TOKEN", "ORCH_DISCORD_USER", "ORCH_DISCORD_CHANNEL")
+    missing = [n for n in names if not env.get(n)]
+    if missing:
+        print("missing in ~/.config/orch/.env: " + ", ".join(missing), file=sys.stderr)
+        return 1
+    cfg, problems = settings(env), []
+    try:
+        app = call(cfg, "GET", "/applications/@me")
+    except DiscordError as e:
+        print(("ORCH_DISCORD_TOKEN is not accepted by Discord: " if e.code == 401 else "")
+              + str(e), file=sys.stderr)
+        return 1
+    if not (app.get("flags") or 0) & INTENTS:
+        problems.append("the Message Content intent is off: turn it on in the Developer Portal "
+                        "(Bot, Privileged Gateway Intents)")
+    try:
+        channel = call(cfg, "GET", f"/channels/{cfg['channel']}")
+        if channel.get("type") not in (0, 5):
+            problems.append("ORCH_DISCORD_CHANNEL is not a text channel")
+        else:
+            print(f"channel #{channel.get('name')} found")
+            problems += lacking(cfg, channel)
+    except DiscordError as e:
+        problems.append(f"ORCH_DISCORD_CHANNEL: the bot can't open that channel ({e})")
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+def lacking(cfg, channel):
+    """The permissions of the bot in the channel's server that are missing."""
+    guilds = call(cfg, "GET", "/users/@me/guilds") or []
+    guild = next((g for g in guilds if g["id"] == channel.get("guild_id")), None)
+    if not guild:
+        return ["the bot is not a member of the channel's server: add it with the invite link"]
+    have = int(guild.get("permissions") or 0)
+    if have & ADMINISTRATOR:
+        return []
+    missing = [name for name, bit in PERMISSIONS.items() if not have & bit]
+    return ["the bot lacks the permissions: " + ", ".join(missing)] if missing else []
+
+
+def main(args):
+    if args.action == "check":
+        return check()
+    cfg = settings()
+    if not cfg:
+        return 0
+    cfg["machine"] = orch.machine_name()  # not in notify: that may ask Tailscale
+    if args.action == "poll":
+        try:
+            return poll(cfg)
+        except DiscordError as e:
+            failed(cfg, e)
+            return 0
+    event = json.loads(args.event)
+    try:
+        send(cfg, event)
+    except DiscordError as e:
+        failed(cfg, e, event.get("pane"))
+    return 0

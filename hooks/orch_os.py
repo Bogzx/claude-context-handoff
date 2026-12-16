@@ -204,6 +204,19 @@ def lock(file):
             continue
 
 
+def try_lock(file):
+    """lock, but False at once when another holds it."""
+    try:
+        if WINDOWS:
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
 def project_slug(path):
     """The folder name of a project's handoffs: /home/me/app -> home-me-app, E:\\app -> E--app."""
     path = path.replace("\\", "/") if WINDOWS else path

@@ -58,6 +58,12 @@ Register-OrchTask 'orch-watchdog' 'orch watchdog: wake idle herdr orchestrators 
     (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)) `
     (New-ScheduledTaskSettingsSet @common -ExecutionTimeLimit (New-TimeSpan -Minutes 5))
 
+# The Discord bot's look at its channel, a minute apart (the shortest this offers). It does nothing
+# without the settings in ~/.config/orch/.env.
+Register-OrchTask 'orch-discord' 'orch discord: alerts and answers through Discord' 'discord poll' `
+    (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)) `
+    (New-ScheduledTaskSettingsSet @common -ExecutionTimeLimit (New-TimeSpan -Minutes 1))
+
 # The phone app's gateway, which earlier versions installed, is gone (2026-12-16).
 if (Get-ScheduledTask orch-serve -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask orch-serve

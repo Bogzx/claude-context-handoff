@@ -574,6 +574,9 @@ def emit(kind, title, body, pane=None, push=False, **extra):
                            check=False)
         except (OSError, subprocess.SubprocessError):
             pass
+    if push:
+        import orch_discord
+        orch_discord.notify(event)
 
 
 def takeover_notes(pane, goal):
@@ -652,7 +655,7 @@ def start_respawn(data, lineage, model):
     if background():
         emit("respawn-failed", "Handoff respawn failed",
              f"{pane}: this agent runs in the background, not in the pane, so nothing can take "
-             f"over from it; its handoff is in {lineage}", pane, push=True)
+             f"over from it; its handoff is in {lineage}", pane, push=True, final=True)
         return False
     pid = claude_pid()
     if not pid:
@@ -722,10 +725,14 @@ def respawn(job):
         kept = {k: v for k, v in job.items() if k not in ("retry", "trying")}
         path.write_text(json.dumps({**kept, "saved": job.get("saved"), **fields}))
 
+    final = False  # whether nothing will retry this takeover: keep() says
+
     def keep():
         """Keep a failed takeover for the watchdog. Returns what happens next, for the alert."""
+        nonlocal final
         tries = (job.get("tries") or 0) + 1
         record(tries=tries, failed=time.time())
+        final = tries >= TAKEOVER_TRIES
         if tries >= TAKEOVER_TRIES:
             return f"; try {tries} of {TAKEOVER_TRIES}, so it needs you"
         return f"; try {tries} of {TAKEOVER_TRIES}, the watchdog tries again when the pane is free"
@@ -741,7 +748,7 @@ def respawn(job):
         print(text, file=sys.stderr)
         herdr("notification", "show", f"{what} failed", "--body", f"{pane}: {text} (see {log})")
         emit("account-failed" if resume else "respawn-failed", f"{what} failed",
-             f"{pane}: {text}", pane, push=True)
+             f"{pane}: {text}", pane, push=True, final=final)
         return False
 
     def postpone(text):

@@ -1003,6 +1003,13 @@ def test_the_check_names_what_is_missing(box, discord, capsys, broken):  # AC20
     assert name in out.out + out.err and TOKEN not in out.out + out.err
 
 
+def test_no_test_can_read_the_real_settings():
+    """A test that forgets to set its own home gets an empty one."""
+    import conftest
+    assert str(Path.home()) != conftest.REAL_HOME
+    assert not (Path.home() / ".config" / "orch" / ".env").exists()
+
+
 # --- end to end: real processes ---------------------------------------------------------------
 
 def wait_until(true, seconds=30):

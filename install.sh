@@ -11,8 +11,9 @@ if [ $# -eq 0 ]; then
   esac
 fi
 hooks=(hooks/context-handoff.py hooks/context-handoff-install.py hooks/orch.py hooks/orch_mcp.py
-       hooks/orch_usage.py hooks/orch_os.py hooks/orch_review.py)
-units=(systemd/orch-watchdog.service systemd/orch-watchdog.timer)
+       hooks/orch_usage.py hooks/orch_os.py hooks/orch_review.py hooks/orch_discord.py)
+units=(systemd/orch-watchdog.service systemd/orch-watchdog.timer
+       systemd/orch-discord.service systemd/orch-discord.timer)
 files=("${hooks[@]}" "${units[@]}" install.sh)
 skills=(orchestrate worker)
 if [ $# -eq 0 ]; then
@@ -50,6 +51,7 @@ if [ $# -eq 0 ]; then
   fi
   if systemctl --user daemon-reload 2>/dev/null; then
     systemctl --user enable --now orch-watchdog.timer
+    systemctl --user enable --now orch-discord.timer
   else
     echo "no systemd user manager: run 'orch watchdog' every 5 minutes another way (cron)" >&2
   fi

@@ -1,4 +1,4 @@
-"""On Windows Path.home() reads USERPROFILE, not HOME, so without this the tests would write into
+"""No test sees the real home. On Windows Path.home() reads USERPROFILE, not HOME, so without this the tests would write into
 the real ~/.claude, and a stub without an extension would lose to the real herdr.exe on PATH."""
 import os
 import sys
@@ -7,9 +7,12 @@ from pathlib import Path
 
 import pytest
 
+# Before any test module loads: some read Path.home() at import. On 2026-12-16 tests that kept the
+# real home read the real ~/.config/orch/.env and sent 25 made-up alerts to the owner's phone.
+REAL_HOME = os.environ.get("HOME")
+os.environ["USERPROFILE"] = os.environ["HOME"] = tempfile.mkdtemp(prefix="orch-tests-home-")
+
 if os.name == "nt":
-    # Before any test module loads: some read Path.home() at import.
-    os.environ["USERPROFILE"] = os.environ["HOME"] = tempfile.mkdtemp(prefix="orch-tests-home-")
     _setenv = pytest.MonkeyPatch.setenv
 
     def setenv(self, name, value, prepend=None):
