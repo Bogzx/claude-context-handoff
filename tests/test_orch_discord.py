@@ -458,6 +458,28 @@ def test_an_alert_waits_out_a_long_rate_limit_without_holding_up_the_poll(
     assert slept == [64, 64] and "for good" in discord.sent()[-1]["content"]
 
 
+@pytest.mark.parametrize("kind", ["ask", "orch-stopped"])
+def test_a_late_alert_never_enters_the_next_runs_thread(box, discord, thread, monkeypatch,
+                                                        kind):  # AC5
+    waiting = []
+    monkeypatch.setattr(box.orch.orch_os, "spawn_detached", lambda cmd, **kw: waiting.append(cmd))
+    if kind == "ask":
+        box.run("ask", "About release 6?")
+    else:
+        box.orch.emit(kind, "Stopped", "About release 6?", BOSS, push=True)
+    box.t += MINUTE
+    box.start_run(goal="release 7")
+    box.poll()
+
+    subprocess.run(waiting[0], env=dict(os.environ, **box.environ()), timeout=60, check=True)
+    box.poll()
+
+    new = next(t["id"] for t in discord.threads() if t["name"].endswith("release 7"))
+    assert not [m for m in discord.sent(new) if "About release 6?" in m["content"]]
+    told = [m for m in discord.sent(CHANNEL) if "About release 6?" in m["content"]]
+    assert len(told) == (0 if kind == "ask" else 1)  # nobody is left to answer
+
+
 def test_a_question_that_could_not_be_sent_is_sent_later_once(box, discord, thread):  # AC3
     discord.status_for = lambda method, path: 500 if method == "POST" else None
     box.run("ask", "OK?", "--option", "Yes", "--option", "No")
@@ -678,6 +700,32 @@ def test_a_question_from_outside_a_run_is_answered_in_the_channel(box, discord):
 
 
 @pytest.mark.parametrize("reply", [True, False])
+def test_an_old_answer_still_counts_after_an_outage(box, discord, reply):  # AC7
+    """Only an old status or stray text in the channel is skipped."""
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    asked = discord.sent(CHANNEL)[-1]["id"]
+    if reply:
+        box.poll()
+    discord.say(CHANNEL, "main", reply_to=asked)
+    box.t += 20 * MINUTE
+    box.poll()
+    assert len(box.prompts()) == 1 and "main" in box.prompts()[0][1]
+
+
+@pytest.mark.parametrize("where", ["a thread", "the channel"])
+def test_status_can_be_the_answer_to_a_question(box, discord, thread, where):  # AC7
+    if where == "a thread":
+        discord.say(thread, "status", reply_to=ask(box, discord, thread, text="Which command?"))
+    else:
+        box.agent("w9:p9", "idle")
+        box.run("ask", "Which command?", pane="w9:p9")
+        discord.say(CHANNEL, "status", reply_to=discord.sent(CHANNEL)[-1]["id"])
+    box.poll()
+    assert len(box.prompts()) == 1 and box.prompts()[0][1].endswith(": status")
+
+
+@pytest.mark.parametrize("reply", [True, False])
 def test_a_dangerous_options_number_is_refused(box, discord, thread, reply):  # AC8
     asked = ask(box, discord, thread, *DEPLOY)
     discord.say(thread, "2", reply_to=asked if reply else None)
@@ -847,6 +895,25 @@ def test_a_crash_while_delivering_delivers_nothing_twice(box, discord, thread, m
     assert "check" in told["content"].lower()
 
 
+@pytest.mark.parametrize("what", ["status", "7"])
+def test_a_crash_after_a_reply_repeats_no_reply(box, discord, thread, monkeypatch, what):  # AC12
+    discord.say(thread, what)
+    before = len(discord.sent(thread))
+    save = box.orch.save
+
+    def dies(path, data):
+        if path.name == "discord.json" and len(discord.sent(thread)) > before:
+            raise KeyboardInterrupt
+        save(path, data)
+    with monkeypatch.context() as m:
+        m.setattr(box.orch, "save", dies)
+        with pytest.raises(KeyboardInterrupt):
+            box.run("discord", "poll")
+    box.poll()
+    box.poll()
+    assert len(discord.sent(thread)) == before + 1
+
+
 def test_messages_arrive_in_order_however_many(box, discord, thread):
     for n in range(120):  # more than one page
         discord.say(thread, f"note {n}.")
@@ -993,6 +1060,7 @@ def test_the_end_of_the_turn_before_is_not_the_answer(box, discord, thread):  # 
         "type": "queued_command", "prompt": delivered(box)}})
     box.t += MINUTE
     box.turn_end(BOSS, "Three of five.")
+    box.agent(BOSS, "idle")
     box.poll()
     assert "Three of five." in discord.sent(thread)[-1]["content"]
 
@@ -1019,6 +1087,23 @@ def test_the_answer_is_that_turns_even_if_another_one_ended_since(box, discord, 
     box.poll()
     [reply] = discord.sent(thread)[before:]
     assert reply["content"] == "Three of five, reported."
+
+
+def test_a_stop_that_a_hook_blocked_is_not_the_end(box, discord, thread):  # AC15
+    """The status is written before the hooks can send the agent on."""
+    before = asked_and_read(box, discord, thread)
+    box.transcript(BOSS, says("Done, I think."))
+    box.t += MINUTE
+    box.turn_end(BOSS, "Done, I think.")
+    box.agent(BOSS, "working")
+    box.poll()
+    assert len(discord.sent(thread)) == before
+
+    box.transcript(BOSS, {"type": "user", "isMeta": True, "message": {"content": "no report"}},
+                   says("Three of five, reported."))
+    box.agent(BOSS, "idle")
+    box.poll()
+    assert [m["content"] for m in discord.sent(thread)[before:]] == ["Three of five, reported."]
 
 
 def test_the_next_sessions_turn_is_not_the_answer(box, discord, thread):  # AC15

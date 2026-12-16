@@ -32,6 +32,7 @@ from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import quote
+from zlib import crc32
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import orch
@@ -132,6 +133,12 @@ def post(cfg, where, text, ping=False, reply_to=None, nonce=None):
     return call(cfg, "POST", f"/channels/{where}/messages", body)
 
 
+def reply(cfg, entry, text, tag):
+    """Reply to the owner's message. With the nonce a crash right after it repeats nothing; tag
+    tells apart the replies that one message can get."""
+    return post(cfg, entry["where"], text, reply_to=entry["id"], nonce=f"{entry['id']}{tag}")
+
+
 def react(cfg, where, mid, emoji):
     call(cfg, "PUT", f"/channels/{where}/messages/{mid}/reactions/{quote(emoji, safe='')}/@me")
 
@@ -188,6 +195,12 @@ def run_key(run):
     return f"{run['orchestrator']}@{run['created']}"
 
 
+def current(key):
+    """The run with this key while it is active, else None: another can have taken its pane."""
+    run = orch.load_run(key.rpartition("@")[0])
+    return run if orch.active(run) and run_key(run) == key else None
+
+
 def thread_name(cfg, run):
     project = os.path.basename((run.get("cwd") or "").rstrip("/")) or run["orchestrator"]
     goal = " ".join((run.get("goal") or "").split())
@@ -232,6 +245,8 @@ def notify(event):
     slim = {k: event.get(k) for k in EVENT_KEYS}
     slim["body"] = (slim["body"] or "")[:1500]
     slim["question"] = (slim["question"] or "")[:QUESTION_CHARS]
+    run = orch.run_of(event["pane"])[0] if event.get("pane") else None
+    slim["run"] = run_key(run) if run else None  # now: the send can come after the run's end
     command = [sys.executable, str(Path(__file__).resolve().parent / "orch.py"), "discord", "send",
                json.dumps(slim)]
     try:
@@ -275,7 +290,9 @@ def send(cfg, event):
 
 def send_once(cfg, event):
     """Post an alert, in its run's thread. A question's message is kept to match the replies."""
-    run = orch.run_of(event["pane"])[0] if event.get("pane") else None
+    run = current(event["run"]) if event.get("run") else None
+    if event["kind"] == "ask" and event.get("run") and not run:
+        return  # nobody is left to answer
     where = thread_of(cfg, run) if run else cfg["channel"]
     text = question_text(event) if event["kind"] == "ask" else alert_text(cfg, event)
     text, nonce = f"<@{cfg['user']}> " + text, event.get("id")  # nonce: a question comes once
@@ -299,7 +316,7 @@ def resend(cfg, run):
         if (q.get("id") and q["id"] not in known and not q.get("answered")
                 and orch.now() - q["time"] > RESEND):
             pane = q.get("pane") or run["orchestrator"]
-            send_once(cfg, dict(q, kind="ask", pane=pane, body=q["text"],
+            send_once(cfg, dict(q, kind="ask", pane=pane, run=run_key(run), body=q["text"],
                                 question=q["text"][:QUESTION_CHARS],
                                 title=f"Question from {pane} on {cfg['machine']}"))
 
@@ -355,21 +372,22 @@ def entries_for(cfg, m, tid, key, channel, state):
     if m["author"]["id"] != cfg["user"] or m.get("type") not in (0, 19) or not text:
         return []
     base = {"id": m["id"], "where": tid, "run": key}
-    if channel and text.lower() == "status":
-        return [reply_entry(base, "", status="*")]
     ref = (m.get("message_reference") or {}).get("message_id")
     qid = next((q for q, e in state["questions"].items()
                 if ref and e["message"] == ref and e["channel"] == tid), None)
-    if channel and qid:
-        return [answer_entry(base, qid, text)]
-    if channel:  # a reply to another machine's question is its to answer
-        return [] if ref else [reply_entry(base, USE_A_THREAD, nonce=m["id"])]
-    if key is None:
+    if channel and not qid:
+        # Old text was written while nothing read the channel. A reply to another machine's
+        # question is its to answer.
+        if int(m["id"]) < int(snowflake(orch.now() - CHANNEL_AGE)) or ref:
+            return []
+        return [reply_entry(base, "", status="*") if text.lower() == "status"
+                else reply_entry(base, USE_A_THREAD)]
+    if not channel and key is None:
         return [reply_entry(base, OVER)]
-    if text.lower() == "status":
-        return [reply_entry(base, "", status=key)]
     if qid:
         return [answer_entry(base, qid, text)]
+    if text.lower() == "status":
+        return [reply_entry(base, "", status=key)]
     if re.fullmatch(r"\d+", text):
         opened = open_questions(state, tid)
         if len(opened) == 1:
@@ -384,9 +402,11 @@ def entries_for(cfg, m, tid, key, channel, state):
 def read_source(cfg, tid, key, channel, ended=False):
     """Take in what the owner wrote since the last look: the cursor moves in the same save that
     adds what there is to do, so a message is taken in once."""
-    after = read()["seen"].get(tid) or tid
-    if channel:
-        after = str(max(int(after), int(snowflake(orch.now() - CHANNEL_AGE))))
+    state = read()
+    after = state["seen"].get(tid) or tid
+    if channel and tid not in state["seen"]:  # the first look: from the oldest question, if any
+        after = min([snowflake(orch.now() - CHANNEL_AGE)] + [
+            e["message"] for e in state["questions"].values() if e["channel"] == tid], key=int)
     while True:
         try:
             page = call(cfg, "GET", f"/channels/{tid}/messages", query=f"?after={after}&limit=100")
@@ -470,9 +490,8 @@ def wait(cfg, entry, blocked):
     told once."""
     blocked.add(entry["pane"])
     if not entry.get("told"):
-        post(cfg, entry["where"], f"{entry['pane']} can't be prompted now (it may be at a dialog "
-             "or gone). Your message waits and is tried again at the next look.",
-             reply_to=entry["id"])
+        reply(cfg, entry, f"{entry['pane']} can't be prompted now (it may be at a dialog or gone). "
+              "Your message waits and is tried again at the next look.", "w")
         change_entry(entry["id"], told=True)
 
 
@@ -482,14 +501,13 @@ def deliver(cfg, entry, ags, blocked):
     if pane in blocked:
         return
     if entry.get("run"):  # looked up now: the run can have ended since this poll began
-        run = orch.load_run(entry["run"].rpartition("@")[0])
-        if not orch.active(run) or run_key(run) != entry["run"]:
-            post(cfg, entry["where"], OVER, reply_to=uid)
+        if not current(entry["run"]):
+            reply(cfg, entry, OVER, "o")
             return drop_entry(uid)
     if entry["kind"] == "answer" and answered(entry["qid"]):
         _, q = orch.find_question(entry["qid"])
-        post(cfg, entry["where"], f"{entry['qid']} is closed: it was answered "
-             f"{(q or {}).get('answer')!r}.", reply_to=uid)
+        reply(cfg, entry, f"{entry['qid']} is closed: it was answered "
+              f"{(q or {}).get('answer')!r}.", "c")
         return drop_entry(uid)
     if (ags.get(pane) or {}).get("agent_status") not in PROMPTABLE or orch.at_dialog(pane):
         return wait(cfg, entry, blocked)
@@ -562,21 +580,23 @@ def turn_of(entry):
     return (began, text, False) if began is not None else None
 
 
-def track(cfg, entry):
+def track(cfg, entry, ags):
     """The orchestrator's last message of the turn that handled the message comes back."""
     turn, status = turn_of(entry), orch.status_of(entry["pane"])
     if turn:
         began, text, followed = turn
         same = status.get("session") in (None, entry.get("session"))
+        # The status is written before a Stop hook can send the agent on: then it still works.
+        still = (ags.get(entry["pane"]) or {}).get("agent_status") in ("working", "blocked")
         # Another session in the pane means that this one ended, and its last turn with it.
-        ended = followed or not same or (status.get("event") == "Stop"
+        ended = followed or not same or (status.get("event") == "Stop" and not still
                                          and (status.get("time") or 0) > began)
         if ended:
             text = text or (status.get("last") if same and not followed else "") or "(no message)"
-            post(cfg, entry["where"], text[:REPLY_CHARS], reply_to=entry["id"])
+            reply(cfg, entry, text[:REPLY_CHARS], "a")
             return change_entry(entry["id"], state="done")
     if not entry.get("long") and orch.now() - entry["at"] >= STILL_WORKING:
-        post(cfg, entry["where"], f"{entry['pane']} is still working on it.", reply_to=entry["id"])
+        reply(cfg, entry, f"{entry['pane']} is still working on it.", "s")
         change_entry(entry["id"], long=True)
     return None
 
@@ -585,20 +605,21 @@ def handle(cfg, entry, ags, blocked):
     uid = entry["id"]
     if entry["kind"] == "reply":
         text = status_for(cfg, entry["status"]) if "status" in entry else entry["text"]
+        # Every machine answers a status, and only one of them stray text in the channel.
+        machine = f"{crc32(cfg['machine'].encode()) & 0xffff:04x}" if "status" in entry else ""
         for n, part in enumerate(chunks(text)):
-            post(cfg, entry["where"], part, reply_to=uid if n == 0 else None,
-                 nonce=entry.get("nonce"))
+            reply(cfg, entry, part, f"{machine}{n}")
         return drop_entry(uid)
     if entry.get("mark"):
         put_mark(cfg, entry)
     if entry["state"] == "delivering":  # a crash left it open whether the agent got it
-        post(cfg, entry["where"], f"I can't tell whether this reached {entry['pane']}. It will "
-             "not be sent again: check the pane.", reply_to=uid)
+        reply(cfg, entry, f"I can't tell whether this reached {entry['pane']}. It will not be sent "
+              "again: check the pane.", "u")
         change_entry(uid, state="done")
     elif entry["state"] == "waiting":
         deliver(cfg, entry, ags, blocked)
     elif entry["state"] == "sent":
-        track(cfg, entry)
+        track(cfg, entry, ags)
 
 
 # --- the poll ---------------------------------------------------------------------------------
