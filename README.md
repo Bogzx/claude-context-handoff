@@ -636,3 +636,7 @@ the first recommendation was a handoff at about 120K and a hard stop at about 20
 instead, because the current models hold up well at high context and the projects (one in particular) are
 large. Limits based on project size were considered and dropped: what fills the context is the task, not the size of
 the repo. Per-project overrides cover the exceptions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
