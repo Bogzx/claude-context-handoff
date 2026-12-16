@@ -1238,6 +1238,12 @@ def test_an_options_name_is_shown_as_it_has_to_be_typed(box, discord, thread):  
     assert box.questions()[0]["answer"] == "Drop *_old"
 
 
+def test_a_link_in_an_options_name_is_shown_in_full(box, discord, thread):  # AC22
+    ask(box, discord, thread, "--option", "[Deploy](https://example.com)", "--option", "<#42>")
+    text = discord.sent(thread)[-1]["content"]
+    assert "**1.** \\[Deploy\\](https://example.com)" in text and "**2.** \\<#42>" in text
+
+
 def test_an_options_spaces_do_not_matter(box, discord, thread):  # AC8, AC22
     asked = ask(box, discord, thread, "--option", "Wait", "--option", "Deploy  it", "--danger",
                 "deploy")
@@ -1292,6 +1298,11 @@ def test_a_table_becomes_a_list(box, discord, thread):  # AC24
         "```\n| a | b |\n| - | - |\n| c | d |\n```")
 
 
+def test_a_table_without_rows_is_left_as_it_is(box, discord, thread):  # AC24
+    table = "| PR | State |\n| --- | --- |"
+    assert answer_of(box, discord, thread, table) == table
+
+
 def test_an_empty_first_cell_shifts_nothing(box, discord, thread):  # AC24
     assert answer_of(box, discord, thread, (
         "| PR | State | Notes |\n| --- | --- | --- |\n|| red | failing |")) == (
@@ -1317,7 +1328,7 @@ def test_the_orchestrator_is_asked_for_an_answer_for_a_phone(box, discord, threa
 
 @pytest.mark.parametrize("goal, shown", [
     ("merge both PRs once the checks pass, 2 yes, 3 yes", "merge both PRs once the checks pass"),
-    ("release v0.13 (Linux + Windows)", "release v0.13"),
+    ("release v0.13 (Linux + Windows)", "release v0.13"), ("release 6 [Linux]", "release 6"),
     ("make the import of old orders from the shop twice as fast as today",
      "make the import of old orders from the shop twice…")])
 def test_the_threads_name_is_short(box, discord, goal, shown):  # AC25

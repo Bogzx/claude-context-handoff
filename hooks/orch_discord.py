@@ -209,7 +209,7 @@ def current(key):
 def thread_name(cfg, run):
     project = os.path.basename((run.get("cwd") or "").rstrip("/")) or run["orchestrator"]
     goal = " ".join((run.get("goal") or "").split())
-    goal = re.split(r"[,;(]|\.(?:\s|$)", goal)[0].strip() or goal
+    goal = re.split(r"[,;(\[]|\.(?:\s|$)", goal)[0].strip() or goal
     if len(goal) > GOAL_CHARS:
         goal = (goal[:GOAL_CHARS].rpartition(" ")[0] or goal[:GOAL_CHARS - 1]) + "…"
     name = " / ".join([project, cfg["machine"]] + ([goal] if goal else []))
@@ -245,7 +245,7 @@ def forget(key, tid):
 
 def plain(text):
     """Text that Discord shows as it is written, on one line."""
-    return re.sub(r"([\\*_~`|])", r"\\\1", " ".join(text.split()))
+    return re.sub(r"([\\*_~`|<\[\]])", r"\\\1", " ".join(text.split()))
 
 
 def fit(text, size):
@@ -281,7 +281,8 @@ def untabled(text):
             parts += [f"{h}: {c}" if h else c for h, c in zip_longest(head[1:], rest, fillvalue="")
                       if c]
             line = "- " + " · ".join(parts)
-        elif re.fullmatch(r"\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?)?\s*", "".join(lines[n + 1:n + 2])):
+        elif re.fullmatch(r"\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?)?\s*", "".join(lines[n + 1:n + 2])) \
+                and "|" in "".join(lines[n + 2:n + 3]):
             head, start = cells(line), n
             continue
         out.append(line)
