@@ -18,11 +18,13 @@ Claude wrote the spec, the tests and the code, so a model from another provider 
 orch review --base origin/main --head <branch> --intent docs/specs/<spec>.md --out .agents/reports/<feature>-review.json
 ```
 
-- It runs `agy` on a Gemini Neon model, and `codex` if agy gives no review. Exit 0: approve. 1: changes wanted. 3: no
+- It runs `agy` on a strong Gemini model (Neon, high), and `codex` if agy gives no review. `--by` and `--model` pick
+  another one; stay off Claude models there, they are the same provider. For a risky change (money, data, security, the
+  core of the product) run both, `--by agy` and `--by codex`: they find different bugs. Exit 0: approve. 1: changes wanted. 3: no
   review happened. Run it in the background; it can take minutes.
 - For a change with no spec, such as a bug fix, write the intent in a file: the problem, the fix and how to see it.
-- It sends the branch's tracked files to that provider. The first time in a repo that isn't public, make sure the user
-  is fine with that. Never use it on a repo with customer data or secrets in git.
+- It sends the branch's tracked files to that provider. Bogdan is fine with that for any of his repos (2026-12-16). In a
+  shared or client repo ask first, and never use it where customer data or secrets are in git.
 - Exit 3: use a fresh Claude agent that hasn't seen the work, and say in the PR that no other provider reviewed it. Don't
   count an empty answer as a pass.
 

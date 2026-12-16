@@ -10,7 +10,26 @@ herdr pane split <worker pane> --direction down --cwd "$PWD" --no-focus         
 herdr agent start <name> --kind claude --pane <pane> -- --dangerously-skip-permissions --model opus --effort high
 ```
 
-Target agents by pane ID. The `herdr` skill has the rest of the CLI.
+## Talking to workers
+
+```bash
+herdr agent list                                             # who runs where, and the status
+herdr agent prompt <pane> "Read .agents/briefs/<worker>-<n>.md and do it."
+orch last <pane>                                             # the last message; read this first
+herdr agent read <pane> --source recent-unwrapped --lines 120   # the screen, when the message isn't enough
+herdr agent send-keys <pane> esc                             # stop the turn
+herdr pane run <pane> "<command>"                            # a shell pane; read it with `herdr pane read`
+```
+
+- Target agents by pane ID, read from the JSON answers, never guessed: names aren't unique.
+- Status: `working`; `idle` and `done` (turn over, ready for a prompt); `blocked` (a question or approval is on screen:
+  read it before you type, because Enter answers it); `unknown` (not proof of anything).
+- Don't prompt a working agent unless the message can't wait. If a prompt seems lost, read the pane before you send it
+  again, or the work is done twice.
+- Always `--no-focus`, and never close panes you didn't create. Never run bare `herdr`, and never stop its server.
+- The rest of the CLI: the `herdr` skill, or `herdr --skill` where it isn't installed.
+
+## Models and shared things
 
 - Opus for specs, implementation and hard reviews; Sonnet for simple or read-only work. Effort high for hard work,
   medium otherwise. Never change a model without saying so.

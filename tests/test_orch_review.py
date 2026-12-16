@@ -99,7 +99,11 @@ def test_agy_reviews_the_branch_on_neon_from_a_clone_without_the_env_file(world,
 
 @pytest.mark.parametrize("answer", [
     json.dumps({"status": "SUCCESS", "response": ""}),  # exit 0 after a denied tool, 2026-12-16
-    "", "not json", agy_says({"verdict": "approve"}),
+    "", "not json", "null", "[]", '"approve"', agy_says({"verdict": "approve"}),
+    agy_says({"verdict": "approve", "findings": [{"severity": "should", "file": None,
+                                                  "line": "unknown", "problem": {},
+                                                  "scenario": []}]}),
+    agy_says({"verdict": "approve", "findings": [dict(MUST, severity=["must"])]}),
     agy_says({"verdict": "approve", "findings": [{"severity": "must"}]})])
 def test_an_answer_that_is_no_review_goes_to_codex(world, capsys, answer):
     world.stub("agy", answer, err="no output produced")
@@ -121,6 +125,24 @@ def test_no_review_from_anyone_is_not_an_approval(world, tmp_path):
     assert not (tmp_path / "r.json").exists()
 
 
+def test_a_reviewer_that_cannot_run_goes_to_codex(world, tmp_path):
+    (tmp_path / "bin" / "agy").write_text("#!/no/such/interpreter\n")
+    (tmp_path / "bin" / "agy").chmod(0o755)
+    world.stub("codex", json.dumps(APPROVE))
+
+    assert world.run() == 0
+
+    assert [c["name"] for c in world.calls()] == ["codex"]
+
+
+def test_the_report_folder_is_made(world, tmp_path):
+    world.stub("agy", agy_says(APPROVE))
+
+    assert world.run("--out", str(tmp_path / "new" / "reports" / "r.json")) == 0
+
+    assert json.loads((tmp_path / "new" / "reports" / "r.json").read_text())["by"] == "agy"
+
+
 def test_a_must_finding_outweighs_an_approve_and_the_report_goes_to_out(world, tmp_path, capsys):
     world.stub("agy", agy_says({"verdict": "approve", "findings": [MUST]}))
 
@@ -130,9 +152,20 @@ def test_a_must_finding_outweighs_an_approve_and_the_report_goes_to_out(world, t
     assert "changes by agy: 1 must, 0 should, 0 nit" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("model, note", [("gemini-4-carbon-high", False),
+                                         ("claude-opus-5-5-high", True)])
+def test_another_agy_model_is_used_as_asked_and_a_claude_one_is_pointed_out(world, capsys, model,
+                                                                            note):
+    world.stub("agy", agy_says(APPROVE))
+
+    assert world.run("--by", "agy", "--model", model) == 0
+
+    [call] = world.calls()
+    assert call["args"][call["args"].index("--model") + 1] == model
+    assert ("not another provider" in capsys.readouterr().err) is note
+
+
 @pytest.mark.parametrize("argv, error", [
-    (["--by", "agy", "--model", "claude-opus-5-5-high"], "Neon model only"),
-    (["--by", "agy", "--model", "gemini-4-carbon-high"], "Neon model only"),
     (["--model", "gemini-4-neon-low"], "--model needs --by"),
     (["--head", "main"], "nothing to review"),
     (["--base", "no-such-ref"], "rev-parse"),

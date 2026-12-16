@@ -57,7 +57,8 @@ if [ $# -eq 0 ]; then
 fi
 for host in "$@"; do
   echo "== $host"
-  ssh "$host" 'mkdir -p ~/.cache/claude-context-handoff/hooks ~/.cache/claude-context-handoff/systemd'
+  ssh "$host" 'rm -rf ~/.cache/claude-context-handoff/skills
+               mkdir -p ~/.cache/claude-context-handoff/hooks ~/.cache/claude-context-handoff/systemd'
   scp -qr skills "$host:.cache/claude-context-handoff/"
   for f in "${files[@]}"; do scp -q "$f" "$host:.cache/claude-context-handoff/$f"; done
   ssh "$host" 'cd ~/.cache/claude-context-handoff && bash install.sh'

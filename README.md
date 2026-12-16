@@ -160,7 +160,8 @@ the briefs. Hard limits such as secrets, production and "ask first" stay in your
 `orch review --intent docs/specs/<spec>.md [--base origin/main] [--head HEAD] [--out report.json]` clones the repo into a
 temporary folder, so the reviewer gets tracked files only, and adds the diff and the spec. It asks `agy` on
 `gemini-4-neon-high` first, then `codex` in its read-only sandbox if `agy` gave no review. `--by agy` or `--by codex`
-picks one. `agy` can run Claude models too, so any model that isn't Neon is refused.
+picks one, and `--model` another model. `agy` can run Claude models too, which is allowed but gets a note: that is not
+another provider.
 
 It exits 0 on approve, 1 when changes are wanted, 2 when it refuses to start and 3 when nobody gave a review. `agy` exits
 0 with an empty answer when it was denied a tool, so only an answer in the expected form counts. The code goes to that

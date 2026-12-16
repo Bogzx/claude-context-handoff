@@ -5,9 +5,9 @@
 writes the diff since the merge base next to it, and has the reviewer read both. The report (JSON:
 by, model, base, head, verdict, findings) goes to --out or stdout.
 
-The reviewer is agy on a Gemini Neon model, or codex when agy gives no review. agy can also run
-Claude models, so its model is always passed and has to be a Neon one. It exits 0 with an empty
-answer when it was refused a tool, so only an answer that fits the schema counts as a review.
+The reviewer is agy on AGY_MODEL, or codex when agy gives no review; --by and --model pick others.
+agy's model is always passed, because it can also run Claude models. It exits 0 with an empty answer
+when it was refused a tool, so only an answer that fits the schema counts as a review.
 
 Exit codes: 0 approve, 1 changes wanted, 2 refused (bad arguments, nothing to review), 3 nobody
 gave a review.
@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import orch
 
-AGY_MODEL = "gemini-4-neon-high"
+AGY_MODEL = "gemini-4-neon-high"  # a good default, not a limit (owner, 2026-12-16)
 REVIEWERS = ("agy", "codex")
 TIMEOUT = 20 * 60  # seconds for one reviewer
 SEVERITIES = ("must", "should", "nit")
@@ -99,6 +99,12 @@ def codex_command(work, model, prompt):
             "--output-last-message", str(work / "answer.json"), prompt]
 
 
+def is_finding(f):
+    return (isinstance(f, dict) and type(f.get("line")) is int
+            and all(isinstance(f.get(k), str) for k in ("severity", "file", "problem", "scenario"))
+            and f["severity"] in SEVERITIES)
+
+
 def parse(text):
     """The review in a reviewer's answer, or None when it isn't one."""
     try:
@@ -108,9 +114,7 @@ def parse(text):
     if not isinstance(data, dict) or data.get("verdict") not in ("approve", "changes"):
         return None
     findings = data.get("findings")
-    if not isinstance(findings, list) or not all(
-            isinstance(f, dict) and set(FINDING) <= set(f) and f["severity"] in SEVERITIES
-            for f in findings):
+    if not isinstance(findings, list) or not all(map(is_finding, findings)):
         return None
     # The verdict follows from the findings, whatever the reviewer wrote next to them.
     verdict = "changes" if any(f["severity"] == "must" for f in findings) else data["verdict"]
@@ -119,20 +123,26 @@ def parse(text):
 
 def run(by, work, model):
     """(review, "") from this reviewer, or (None, why there is none)."""
-    if not shutil.which(by):
+    program = shutil.which(by)
+    if not program:
         return None, f"{by} is not installed"
     prompt = PROMPT.format(work=work, tools=AGY_TOOLS.format(work=work) if by == "agy" else "")
     command = (agy_command if by == "agy" else codex_command)(work, model, prompt)
     try:
-        out = subprocess.run(command, cwd=work / "repo", stdin=subprocess.DEVNULL,
+        # The path which() found: Windows doesn't find a codex.cmd by the name alone.
+        out = subprocess.run([program, *command[1:]], cwd=work / "repo", stdin=subprocess.DEVNULL,
                              capture_output=True, encoding="utf-8", errors="replace",
                              timeout=TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         return None, f"{by} gave no answer in {TIMEOUT // 60} minutes"
+    except OSError as e:
+        return None, f"{by} could not run: {e}"
     if by == "agy":
         try:
             answer = json.loads(out.stdout)
         except ValueError:
+            answer = {}
+        if not isinstance(answer, dict):
             answer = {}
         review = parse(answer.get("structured_output") or answer.get("response") or "")
     else:
@@ -147,10 +157,11 @@ def run(by, work, model):
 def main(args):
     repo = Path(git(Path(args.repo).resolve(), "rev-parse", "--show-toplevel").strip())
     model = args.model
-    if args.by in (None, "agy") and model and "neon" not in model:
-        orch.die(f"agy reviews on a Gemini Neon model only, not {model} (owner, 2026-12-16)")
     if model and not args.by:
         orch.die("--model needs --by")
+    if model and "claude" in model:
+        print(f"note: {model} is not another provider's model than the agents that wrote this",
+              file=sys.stderr, flush=True)
     try:
         intent = Path(args.intent).read_text(encoding="utf-8")
     except OSError as e:
@@ -174,6 +185,7 @@ def main(args):
         shutil.rmtree(work, ignore_errors=True)
     report = json.dumps({"by": by, "model": used, "base": base, "head": head, **review}, indent=1)
     if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(report + "\n", encoding="utf-8")
         counts = ", ".join(f"{sum(f['severity'] == s for f in review['findings'])} {s}"
                            for s in SEVERITIES)

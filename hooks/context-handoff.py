@@ -36,6 +36,7 @@ Thresholds can be overridden per project in that project's .claude/settings.loca
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -364,7 +365,7 @@ def log_reading(lineage):
                 "part by D-number or keyword when it bears on the work, and don't read it through")
     # A log from before the list: its first reader makes the list, from every entry's first line.
     entries = r"grep -E '^ {0,3}([-*] +)?(\*\*)?D[0-9]+[a-z]?\b'"
-    return (f"the first line of every decision with `{entries} {log} | cut -c1-200`, then {recent}, "
+    return (f"the first line of every decision with `{entries} {shlex.quote(str(log))} | cut -c1-200`, then {recent}, "
             f"and fill {lineage / IN_FORCE} before anything else: one line per decision that still "
             "binds, looking entries up in the log where their first line isn't enough")
 

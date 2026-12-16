@@ -572,6 +572,8 @@ def test_takeover_of_a_large_log_reads_the_list_in_force_and_the_last_generation
 
 
 def test_the_takeover_of_a_large_log_from_before_the_list_builds_the_list(hook, tmp_path):
+    tmp_path = tmp_path / "My Project"  # the command has to survive a space in the path
+    tmp_path.mkdir()
     (tmp_path / "decisions.md").write_text("# Log\n## Generation 1\n- D1 " + "x" * 40_000
                                            + "\n## Generation 2: t\n- D2 b\n## Generation 3: t\n")
 

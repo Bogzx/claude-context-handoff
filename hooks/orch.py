@@ -1937,7 +1937,8 @@ def main(argv=None):
     rv.add_argument("--head", default="HEAD")
     rv.add_argument("--by", choices=["agy", "codex"],
                     help="only this reviewer (default: agy, then codex if agy gives no review)")
-    rv.add_argument("--model", help="with --by; agy takes Gemini Neon models only")
+    rv.add_argument("--model", help="with --by; agy's default is a Gemini Neon model, "
+                                       "`agy models` lists the others")
     rv.add_argument("--out", help="write the report (JSON) here instead of printing it")
     rv.set_defaults(func=cmd_review)
 
