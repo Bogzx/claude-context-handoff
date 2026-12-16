@@ -37,7 +37,7 @@ Answering
 - AC7. A Discord reply to a question's message answers that question. A number picks that option and records its label, any
   other text is recorded as written. A bare number in the thread answers the question if exactly one is open there, else
   the bot says which are open.
-- AC8. An option with a danger is picked only by its full label (case and outer spaces don't matter). Its number gets the
+- AC8. An option with a danger is picked only by its full label (case and the number of spaces don't matter). Its number gets the
   reply "type <label> in full", and the question stays open.
 - AC9. Free text on a question that has a dangerous option reaches the agent marked as no approval of that option.
 - AC10. A recorded answer gets a check mark. A number or an option's name for a question closed meanwhile gets a reply that

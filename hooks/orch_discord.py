@@ -256,8 +256,13 @@ def fit(text, size):
     return text + (fence if text.count("```") % 2 else "")
 
 
+def brief(text, width=100):
+    """Its first line, without code fences: one line of a list."""
+    return orch.first_line(text.replace("```", ""), width)
+
+
 def cells(line):
-    return [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", re.sub(r"^\||(?<!\\)\|$", "", line.strip()))]
 
 
 def untabled(text):
@@ -272,7 +277,7 @@ def untabled(text):
             if n == start + 1:
                 continue  # the line of dashes
             first, *rest = cells(line)
-            parts = [f"**{first.strip('*')}**"] if first.strip("*") else []
+            parts = [first if "*" in first else f"**{first}**"] if first else []
             parts += [f"{h}: {c}" if h else c for h, c in zip_longest(head[1:], rest, fillvalue="")
                       if c]
             line = "- " + " · ".join(parts)
@@ -333,7 +338,7 @@ def question_text(cfg, event):
 
 
 def alert_text(cfg, event):
-    body, pane = event["body"], f"{event.get('pane')}: "
+    body, pane = event["body"], f"{event['pane']}: " if event.get("pane") else ""
     body = body[len(pane):] if body.startswith(pane) else body  # the end says it
     return laid_out(cfg, BELL if event["kind"] == "test" else WARNS, event["title"],
                     [untabled(body)], event)
@@ -409,10 +414,15 @@ def closed_text(q):
     return f"This question is already closed. The answer was **{answer}**."
 
 
+def same(text, label):
+    """Case and spaces don't matter: Discord shows several spaces as one."""
+    return text.lower().split() == label.lower().split()
+
+
 def is_pick(q, text):
     """A number or an option's name: it means nothing once the question is closed."""
     return bool(re.fullmatch(r"\d+", text)) or any(
-        text.lower() == o["label"].strip().lower() for o in q.get("options") or [])
+        same(text, o["label"]) for o in q.get("options") or [])
 
 
 def message_entry(base, text, closed=None):
@@ -445,11 +455,11 @@ def answer_entry(base, qid, text):
                                      f"({picked['danger']}).\n\nTo pick it, **type "
                                      f"{plain(picked['label'])} in full**.")
         text = picked["label"]
-    elif options and not any(text.lower() == label.strip().lower() for label in labels):
+    elif options and not any(same(text, label) for label in labels):
         risky = [o["label"] for o in options if o["danger"] != "none"]
         text += f" (no approval of {', '.join(risky)})" if risky else ""
     else:
-        text = next((label for label in labels if text.lower() == label.strip().lower()), text)
+        text = next((label for label in labels if same(text, label)), text)
     return dict(base, kind="answer", qid=qid, text=text, said=said, state="waiting",
                 pane=q.get("pane") or (run or {}).get("orchestrator"))
 
@@ -482,7 +492,7 @@ def entries_for(cfg, m, tid, key, channel, state):
         if len(opened) == 1:
             return [answer_entry(base, opened[0], text)]
         return [reply_entry(base, "**Reply to the question you mean**\n\n" + "\n".join(
-            f"- {orch.first_line(orch.find_question(q)[1]['text'], 100)}" for q in opened)
+            f"- {brief(orch.find_question(q)[1]['text'])}" for q in opened)
             if opened else "No question is open here.")]
     return [message_entry(base, text)]
 
@@ -549,13 +559,13 @@ def status_text(cfg, run, ags, detail):
     else:
         counts = {s: states.count(s) for s in sorted(set(states))}
         parts.append("**Workers:** " + (", ".join(f"{n} {s}" for s, n in counts.items()) or "none"))
-    opened = [f"- {orch.first_line(q['text'], 100)} (`{q['id']}`)"
+    opened = [f"- {brief(q['text'])} (`{q['id']}`)"
               for q in run.get("questions") or [] if not q.get("answered")]
     if opened:
         parts.append("\n".join(["**Open questions**"] + opened))
     summary = (orch.status_of(pane).get("report") or {}).get("summary")
     if summary:
-        parts.append("**Last report**\n" + orch.first_line(summary, 160))
+        parts.append("**Last report**\n" + brief(summary, 160))
     return "\n\n".join(parts)
 
 
@@ -593,8 +603,8 @@ def deliver(cfg, entry, ags, blocked):
     """Prompt the agent. `delivering` is saved before, so a crash in between is never repeated."""
     if entry["kind"] == "answer" and entry["run"] and answered(entry["qid"]):
         _, q = orch.find_question(entry["qid"])  # it was still open when the owner's text was read
-        if q and not is_pick(q, entry["said"]):
-            entry = message_entry({k: entry[k] for k in ("id", "where", "run")}, entry["said"], q)
+        if q and entry.get("said") and not is_pick(q, entry["said"]):
+            entry = message_entry(entry, entry["said"], q)
             change_entry(entry["id"], **entry)
     uid, pane = entry["id"], entry["pane"]
     if pane in blocked:

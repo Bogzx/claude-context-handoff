@@ -1238,6 +1238,15 @@ def test_an_options_name_is_shown_as_it_has_to_be_typed(box, discord, thread):  
     assert box.questions()[0]["answer"] == "Drop *_old"
 
 
+def test_an_options_spaces_do_not_matter(box, discord, thread):  # AC8, AC22
+    asked = ask(box, discord, thread, "--option", "Wait", "--option", "Deploy  it", "--danger",
+                "deploy")
+    assert "**2.** Deploy it ⚠️" in discord.sent(thread)[-1]["content"]
+    discord.say(thread, "Deploy it", reply_to=asked)
+    box.poll()
+    assert box.questions()[0]["answer"] == "Deploy  it"
+
+
 def test_status_is_laid_out_in_parts(box, discord, thread):  # AC23
     busy_run(box)
     [q] = box.questions()
@@ -1248,6 +1257,19 @@ def test_status_is_laid_out_in_parts(box, discord, thread):  # AC23
     assert workers == f"**Workers**\n- `{W1}` builder: working"
     assert opened == f"**Open questions**\n- Merge PR #4? (`{q['id']}`)"
     assert report == "**Last report**\n3 of 5 fixes are in"
+
+
+def test_code_in_a_question_swallows_nothing_of_the_status(box, discord, thread):  # AC23, AC24
+    ask(box, discord, thread, text="```\nTraceback\n```\nRevert?")
+    discord.say(thread, "status")
+    box.poll()
+    text = discord.sent(thread)[-1]["content"]
+    assert "- Traceback (`q" in text and "```" not in text
+
+
+def test_an_alert_without_a_pane_keeps_its_text(box, discord, thread):  # AC21
+    box.orch.emit("test", "Check", "None: no workers left", push=True)
+    assert "None: no workers left" in discord.sent(CHANNEL)[-1]["content"]
 
 
 def answer_of(box, discord, thread, last):
@@ -1268,6 +1290,18 @@ def test_a_table_becomes_a_list(box, discord, thread):  # AC24
         "```\n| a | b |\n| - | - |\n| c | d |\n```")) == (
         "Two left:\n\n- **#4** · State: green\n- **#5**\n\nDone.\n"
         "```\n| a | b |\n| - | - |\n| c | d |\n```")
+
+
+def test_an_empty_first_cell_shifts_nothing(box, discord, thread):  # AC24
+    assert answer_of(box, discord, thread, (
+        "| PR | State | Notes |\n| --- | --- | --- |\n|| red | failing |")) == (
+        "- State: red · Notes: failing")
+
+
+def test_a_tables_own_asterisks_stay(box, discord, thread):  # AC24
+    assert answer_of(box, discord, thread, (
+        "| Pattern | Action |\n| --- | --- |\n| *.csv | keep |\n| * | drop |\n| **a** | keep |")) == (
+        "- *.csv · Action: keep\n- * · Action: drop\n- **a** · Action: keep")
 
 
 def test_a_cut_answer_says_so_and_closes_its_code(box, discord, thread):  # AC24
@@ -1308,6 +1342,42 @@ def test_own_words_on_a_closed_question_reach_the_orchestrator(box, discord, thr
     assert "then fix the login first" in text and "Merge PR #4?" in text and "'Wait'" in text
     assert "approves no deploy" in text and "no approval of" not in text
     assert (said, EYES) in discord.reactions and (said, CHECK) not in discord.reactions
+
+
+def test_own_words_that_wait_are_said_to_wait_once(box, discord, thread):  # AC10, AC11
+    asked = ask(box, discord, thread)
+    box.agent(BOSS, "blocked")
+    discord.say(thread, "fix the login first", reply_to=asked)
+    box.poll()
+    path = box.root / "runs" / f"{BOSS.replace(':', '-')}.json"
+    run = json.loads(path.read_text())
+    run["questions"][0].update(answer="no", answered=box.t)  # at the desk
+    path.write_text(json.dumps(run))
+    with discord.lock:
+        for m in discord.messages[thread]:
+            m.pop("nonce", None)  # minutes later Discord has forgotten it
+    before = len(discord.sent(thread))
+    box.poll()
+    assert len(discord.sent(thread)) == before
+    box.agent(BOSS, "idle")
+    box.poll()
+    assert "fix the login first" in box.prompts()[-1][1] and "'no'" in box.prompts()[-1][1]
+
+
+def test_an_answer_saved_before_an_update_is_let_go_once_closed(box, discord, thread):  # AC10
+    asked = ask(box, discord, thread)
+    box.refuse(BOSS)
+    discord.say(thread, "yes", reply_to=asked)
+    box.poll()
+    path = box.root / "discord.json"
+    state = json.loads(path.read_text())
+    del state["inbox"][0]["said"]  # the version before did not save it
+    path.write_text(json.dumps(state))
+    box.refuse()
+    box.run("answer", box.questions()[0]["id"], "no")
+    box.poll()
+    assert "already closed" in discord.sent(thread)[-1]["content"]
+    assert json.loads(path.read_text())["inbox"] == []
 
 
 @pytest.mark.parametrize("said", ["2", "deploy IT"])
