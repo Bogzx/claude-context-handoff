@@ -123,13 +123,13 @@ def test_new_starts_an_orchestrator_with_its_brief_log_and_run(world, capsys):
     assert tab[tab.index("--cwd") + 1] == str(world.folder) and "--no-focus" in tab
     assert tab[tab.index("--label") + 1] == "beta"
     rec = world.record()
-    assert rec["pane"] == PANE and rec["by"] == "cli" and rec["error"] is None
+    assert rec["pane"] == PANE and rec["error"] is None
     assert [(s["step"], s["status"]) for s in rec["steps"]] == [
         ("pane", "ok"), ("claude", "ok"), ("run", "ok"), ("read", "doing")]
     assert world.steps() == [("pane", "ok"), ("claude", "doing"), ("claude", "ok"),
                              ("run", "ok"), ("read", "doing")]
     first = world.events("start")[0]
-    assert first["action"] == "r1" and first["pane"] == PANE and first["by"] == "cli"
+    assert first["action"] == "r1" and first["pane"] == PANE
     assert first["folder"] == str(world.folder) and first["goal"] == "Ship the beta"
     # the decision log: the hook's header, then the goal and the rules as the owner's entries
     lineage = Path(rec["lineage"])
@@ -138,6 +138,9 @@ def test_new_starts_an_orchestrator_with_its_brief_log_and_run(world, capsys):
     log = (lineage / "decisions.md").read_text()
     assert log.startswith("# Decision log") and "## Generation 1\n" in log
     assert (lineage / ".decisions.sealed").read_text() == log
+    in_force = (lineage / "in-force.md").read_text()  # the goal and the rules bind from the start
+    assert '- **D1** ' in in_force and '"Ask before a deploy"' in in_force
+    assert (lineage / ".in-force.sealed").read_text() == in_force
     entries = world.orch.parse_decisions(log)
     assert [(e["id"], e["who"], e["quote"]) for e in entries] == [
         ("D1", "user", "Ship the beta"), ("D2", "user", "No pushes to main"),
@@ -178,13 +181,11 @@ def test_the_plan_question_moves_the_start_on_and_a_revision_replaces_it(world, 
     world.orch.answer(second["id"], "Approve and start workers")
 
     assert world.steps()[-1] == ("plan", "ok")
-    assert world.orch.start_done(world.record()) is True
 
 
 def test_without_plan_first_the_start_ends_with_the_brief(world):
     assert world.run("--id", "r1") == 0
     assert world.steps()[-1] == ("brief", "ok")
-    assert world.orch.start_done(world.record()) is True
     assert "## Start\n\nStart on the goal." in Path(world.record()["brief"]).read_text()
 
 
@@ -209,18 +210,6 @@ def test_a_dialog_is_the_trust_step_and_is_waited_for(world):
     assert dialog["pane"] == PANE and dialog["action"] == "r1"
     assert "folder trust" in dialog["body"]
     assert world.herdr.prompts  # the brief went out once the dialog was answered
-
-
-def test_a_start_from_the_phone_runs_from_its_record_without_the_dialog_alert(world):
-    rec = world.new.check({"folder": str(world.folder), "goal": "Ship", "until": "+2h",
-                           "id": "a1", "by": "phone"})
-    assert world.new.accept(rec) and not world.new.accept(dict(rec))  # the id is taken
-    world.herdr.states = ["blocked"] * 5 + ["idle"]
-
-    assert world.new.start(world.orch.load(world.orch.STARTS / "a1" / "new.json")) == 0
-
-    assert ("trust", "ok") in world.steps() and world.events("respawn-dialog") == []
-    assert world.events("start")[0]["by"] == "phone"
 
 
 def test_nobody_answering_the_dialog_fails_the_trust_step_and_registers_no_run(world):
@@ -303,28 +292,6 @@ def test_a_dialog_that_shows_after_the_prompt_gets_no_enter(world):
     assert "at a dialog" in world.record()["error"]
 
 
-def test_a_retried_brief_is_not_typed_into_a_dialog(world):
-    world.herdr.start_on = 3  # the first brief never starts: the start fails at it
-    assert world.run("--id", "r1") == 1
-    assert world.steps()[-1] == ("brief", "failed")
-    world.herdr.prompts, world.herdr.screens = [], [TRUST_NARROW]
-    world.herdr.calls.clear()
-
-    assert world.new.start(world.record()) == 1
-
-    assert typed(world.herdr) == [] and "at a dialog" in world.record()["error"]
-
-
-def test_a_quit_answers_a_trust_question_that_herdr_calls_idle(world):
-    world.herdr.agent, world.herdr.screens = "idle", [TRUST_NARROW]
-    world.herdr.states = []
-
-    world.new.exit_agent(PANE)
-
-    assert world.herdr.prompts == []  # /exit would land in the question
-    assert ("agent", "send-keys", PANE, "enter") in world.herdr.calls
-
-
 def test_a_worktree_start_works_in_a_new_branch_next_to_the_folder(world, tmp_path):
     repo = world.folder
     git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
@@ -392,88 +359,3 @@ def test_refused_before_anything_happens(world, capsys, argv, error):
                          *argv])
     assert error in capsys.readouterr().err
     assert world.herdr.calls == [] and not world.orch.STARTS.exists()
-
-
-def env(world, **values):
-    world.orch.CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    world.orch.CONFIG.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
-
-
-def test_a_phone_start_stays_inside_the_start_roots(world):
-    def check(folder, **extra):
-        return world.new.check({"folder": str(folder), "goal": "x", "until": "+1h", **extra},
-                               strict=True)
-    live = world.home / "live"
-    live.mkdir()
-    with pytest.raises(SystemExit, match="2"):
-        check(world.folder)  # no roots set: starts from the app are off
-    env(world, ORCH_START_ROOTS="~/Repo,~/live", ORCH_START_EXCLUDE="~/live")
-    assert check(world.folder)["cwd"] == str(world.folder)
-    for folder, text in ((live, "excluded from starts"), (world.home, "outside the start")):
-        with pytest.raises(world.orch.Refused) as e:
-            check(folder)
-        assert text in e.value.text
-    world.orch.save_run(PANE, world.orch.new_run(PANE, world.t + 3600, "g", {},
-                                                 str(world.folder), world.t), "start")
-    with pytest.raises(world.orch.Refused) as e:
-        check(world.folder)
-    assert f"{PANE} works in ~/Repo/my-app already" in e.value.text
-
-
-TRUST_SCREEN = """\
-❯ Yes, a shell prompt that happens to start like an answer
- Accessing workspace:
-
- /home/me/Repo/my-app
-
- Quick safety check: Is this a project you created or one you trust? (Like your own code, a
- well-known open source project, or work from your team).
-
- {a} No, exit
- {b} Yes, I trust this folder
-
- Enter to confirm · Esc to cancel"""  # Claude Code 2.x, cursor on "No, exit" at first
-NUMBERED = """\
- Do you trust the files in this folder?
-
- ❯ 1. Yes, proceed
-   2. No, exit
-
- Enter to confirm · Esc to exit"""  # an older Claude Code
-
-
-@pytest.mark.parametrize(("cursor", "choice", "keys"), [
-    (0, "allow", ["down", "enter"]), (0, "deny", ["enter"]),
-    (1, "allow", ["enter"]), (1, "deny", ["up", "enter"])])
-def test_trust_keys_move_from_the_cursor_to_yes_or_no(world, cursor, choice, keys):
-    screen = TRUST_SCREEN.format(a="❯" if cursor == 0 else " ", b="❯" if cursor == 1 else " ")
-    assert world.new.trust_keys(screen.split("\n"), choice) == keys
-    assert world.new.trust_keys(NUMBERED.split("\n"), choice) == (
-        ["enter"] if choice == "allow" else ["down", "enter"])
-
-
-@pytest.mark.parametrize("screen", [
-    "Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No",  # not trust
-    TRUST_SCREEN.format(a=" ", b=" "),  # no cursor
-    "Do you trust this folder?\n❯ 1. Yes, proceed\n  2. Yes, and remember",  # no No
-    "", None])
-def test_trust_keys_refuse_any_other_screen(world, screen):
-    assert world.new.trust_keys(screen.split("\n") if screen else screen, "allow") is None
-
-
-def test_a_cancel_stops_a_start_waiting_at_the_trust_question(world, monkeypatch):
-    world.herdr.states = ["blocked"]
-    polls = []
-
-    def sleep(seconds):  # the owner cancels a minute into the wait
-        polls.append(seconds)
-        world.t += seconds
-        if len(polls) == 60:
-            world.orch.save(world.orch.STARTS / "r1" / "cancelled.json",
-                            {"time": world.t, "by": "phone"})
-
-    monkeypatch.setattr(world.orch, "sleep", sleep)
-    assert world.run("--id", "r1") == 1
-    assert len(polls) == 60  # it stopped at the next poll, not after 15 minutes
-    assert world.steps()[-1] == ("trust", "doing")  # no failed step: the cancel says it all
-    assert world.orch.load_run(PANE) == {} and world.herdr.prompts == []

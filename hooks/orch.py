@@ -21,9 +21,6 @@ at every turn end (background tasks still running, last message). From those two
                   when it is next idle (the watchdog does it) or at its next handoff.
   orch usage      account windows from the statusline and tokens per agent (orch_usage.py).
   orch new        a new orchestrator in a new herdr tab: brief, decision log, run (orch_new.py).
-  orch machine    this machine's gaming flag, for the app's New orchestrator form.
-  orch serve      the HTTP gateway for the owner's phone app, on the tailnet only, and
-  orch pair       its pairing token (orch_serve.py).
 
 Agents report at turn end through the orch MCP server (orch_mcp.py), into
 ~/.claude/handoffs/agents/<pane>.json next to the Stop hook's status.
@@ -61,7 +58,7 @@ NUDGE_EVERY = 15 * 60
 NUDGE_BACKOFF = 60 * 60  # after IGNORED nudges in a row on the same problem
 IGNORED = 3
 DANGER = ("none", "deploy", "prod", "destructive")  # what saying yes to an option does
-EVIDENCE = ("pr", "branch", "files", "tests")  # what backs a question: the app's chips
+EVIDENCE = ("pr", "branch", "files", "tests")  # what backs a question
 EVIDENCE_TABS = ("report", "diff")  # where a chip with a pane opens that agent
 ANSWERED_SHOWN = 10 * 60  # an answered question stays in status this long (other devices)
 HOOK = Path(__file__).resolve().parent / "context-handoff.py"
@@ -77,7 +74,6 @@ STOPPED = {"limit": "stopped at its usage limit",
            "trust": "its pane is at Claude's folder-trust question: Enter there quits Claude"}
 PROC = Path("/proc")
 STARTS = Path.home() / ".claude" / "orch" / "new"  # orch new: <id>/new.json and <id>/brief.md
-START_SHOWN = 86400  # an unfinished start shows in the fleet this long
 SMALL_CONTEXT = 60_000  # a switching agent with less context is resumed, not handed off
 HANDOFF_WAIT = 30 * 60  # a switch handoff not written by then: resume the agent instead
 SWITCH_BUDGET = 200  # seconds of resumes per watchdog pass (its unit times out at 300)
@@ -122,8 +118,7 @@ def save(path, data):
 
 
 class Refused(SystemExit):
-    """Why a command can't be carried out: the CLI prints it and exits 2, the gateway (orch
-    serve) answers the app with it."""
+    """Why a command can't be carried out: the CLI prints it and exits 2."""
 
     def __init__(self, text):
         super().__init__(2)
@@ -172,13 +167,13 @@ def not_typable(pane):
     return None
 
 
-def pane_view(pane, info, listed=True):
+def pane_view(pane, info):
     """What the pane shows in place of a conversation: "agents", "trust" or None. `info` is its
-    entry in `herdr agent list`, or `pane list` with listed=False. herdr calls an agent at the
-    trust question blocked, so only such a one needs its screen read."""
+    entry in `herdr agent list`. herdr calls an agent at the trust question blocked, so only such
+    a one needs its screen read."""
     if AGENTS_VIEW.search((info or {}).get("terminal_title") or ""):
         return "agents"
-    if listed and (info or {}).get("agent_status") != "blocked":
+    if (info or {}).get("agent_status") != "blocked":
         return None
     return "trust" if at_trust_question(screen_lines(pane, 40, "visible", "pane")) else None
 
@@ -188,21 +183,6 @@ def at_trust_question(lines):
     pane keeps them above the shell prompt long after Claude quit."""
     words = " ".join(lines or []).split()
     return "Esc to cancel" in " ".join(words[-8:]) and "trust this folder" in " ".join(words)
-
-
-def other_panes(ags):
-    """The panes herdr lists no agent for that show the agents view or the trust question."""
-    try:
-        panes = json.loads(herdr("pane", "list").stdout)["result"]["panes"]
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        return []
-    out = []
-    for p in panes:
-        if p["pane_id"] not in ags:
-            shown = pane_view(p["pane_id"], p, listed=False)
-            if shown:
-                out.append({"pane": p["pane_id"], "state": VIEW_STATE[shown], "cwd": p.get("cwd")})
-    return out
 
 
 def screen_lines(pane, lines, source="recent", kind="agent"):
@@ -297,7 +277,7 @@ def last_limit(records):
 
 # --- this machine ------------------------------------------------------------------------
 
-CONFIG = Path.home() / ".config" / "orch" / ".env"  # the gateway's: token, key, allow-list
+CONFIG = Path.home() / ".config" / "orch" / ".env"  # settings: ORCH_MACHINE
 
 
 def read_env(path=None):
@@ -331,7 +311,7 @@ def tailnet_name():
 
 
 def machine_name(env=None):
-    """The name the owner's app knows this machine by: ORCH_MACHINE in ~/.config/orch/.env, else
+    """This machine's name in alerts: ORCH_MACHINE in ~/.config/orch/.env, else
     its Tailscale device name, else the hostname."""
     env = read_env() if env is None else env
     return env.get("ORCH_MACHINE") or tailnet_name() or socket.gethostname()
@@ -613,7 +593,7 @@ def default_answer(run, options, kind, default, by):
 
 
 def check_evidence(evidence, rule):
-    """Refuse what the app couldn't show: evidence is a list of {kind, label, pane?, tab?, ok?},
+    """Refuse malformed evidence: evidence is a list of {kind, label, pane?, tab?, ok?},
     rule a decision id."""
     for e in evidence:
         if not isinstance(e, dict) or e.get("kind") not in EVIDENCE:
@@ -634,7 +614,7 @@ def check_evidence(evidence, rule):
 
 def ask(pane, text, options=(), kind=None, default=None, by=None, evidence=(), rule=None):
     """Log a question for the owner in the pane's run and events.jsonl and push it; returns its
-    id. options: [{"label", "danger"}], the answers the owner's app offers as buttons. kind
+    id. options: [{"label", "danger"}], the answers the owner can pick. kind
     "plan": the plan of a new orchestrator (`orch new --plan-first`), drawn from its report.
     default, by: the option it goes to with no reply by that time (default_answers). evidence,
     rule: what backs it and the owner rule it touches, shown on the card (check_evidence)."""
@@ -682,35 +662,6 @@ class OptionAction(argparse.Action):
         else:
             options.append({"label": value, "danger": "none"})
         namespace.options = options
-
-
-def machine_state():
-    """This machine's flags from the owner: {gaming, gaming_since, gaming_by}."""
-    return load(STARTS.parent / "machine.json")
-
-
-def set_gaming(on, by):
-    """Mark the machine as gaming (the owner plays on it: no heavy work there) or not. It only
-    informs: a start can still choose this machine. Logged when it changes."""
-    state = machine_state()
-    if bool(state.get("gaming")) != on:
-        state = {"gaming": on, "gaming_since": now() if on else None, "gaming_by": by}
-        save(STARTS.parent / "machine.json", state)
-        emit("gaming", f"Gaming {'on' if on else 'off'} on {machine_name()}", f"by {by}",
-             gaming=on, by=by)
-    return state
-
-
-def cmd_machine(args):
-    state = set_gaming(args.gaming == "on", "orch machine") if args.gaming else machine_state()
-    if args.json:
-        print(json.dumps({"gaming": bool(state.get("gaming")),
-                          "gaming_since": state.get("gaming_since")}, indent=1))
-    elif state.get("gaming"):
-        print(f"gaming since {clock(state['gaming_since'])}, by {state.get('gaming_by')}")
-    else:
-        print("not gaming")
-    return 0
 
 
 def cmd_ask(args):
@@ -815,19 +766,6 @@ def start_step(rec, step, status, text="", **extra):
          **extra)
 
 
-def start_cancelled(rec):
-    """{time, by} once the start was cancelled, else {}. A file of its own (<id>/cancelled.json),
-    so a running start's saves of new.json can't drop it."""
-    return load(STARTS / rec["id"] / "cancelled.json")
-
-
-def start_done(rec):
-    """Whether a start got through its last step: the plan answered with --plan-first, else the
-    brief sent."""
-    last = "plan" if rec.get("plan_first") else "brief"
-    return any(s["step"] == last and s["status"] == "ok" for s in rec.get("steps") or [])
-
-
 def cmd_answer(args):
     pane = answer(args.id, args.text)
     print(f"answered {args.id}; prompted {pane}")
@@ -896,7 +834,7 @@ def cmd_last(args):
 
 def shown_questions(run, at):
     """The run's open questions, and those answered in the last ANSWERED_SHOWN seconds (with
-    `answer` and `answered`), so another device sees the answer."""
+    `answer` and `answered`), so a later status still shows the answer."""
     return [q for q in (run or {}).get("questions") or []
             if not q.get("answered") or q["answered"] >= at - ANSWERED_SHOWN]
 
@@ -1081,7 +1019,7 @@ def nudge_reasons(run, ags, at, ws):
 
 def stop_alert(orch, run, agent, v, state, host):
     """The title and body of the alert for a lead that stopped: which one, what stopped it and
-    what the owner can do. The view decides that last part, as in the app."""
+    what the owner can do. The view decides that last part."""
     name = lead_name(orch, run, agent)
     why = ((v["limit"] or {}).get("text") or "").strip().rstrip(".") or STOPPED[state]
     if v["pane_view"] == "trust":
@@ -1469,7 +1407,7 @@ def apply_switch(job):
     path = ROOT / "accounts.json"
     acc = load(path)
     sw = (acc.get("switch") or {}).pop(job["pane"], None)
-    if (sw or {}).get("reason"):  # moved by the spill rule: the app shows it
+    if (sw or {}).get("reason"):  # moved by the spill rule: status shows it
         acc.setdefault("moved", {})[job["pane"]] = {"account": job["account"], "time": now(),
                                                     "how": "resume", "reason": sw["reason"]}
         (acc.get("failed") or {}).pop(job["pane"], None)
@@ -1602,7 +1540,7 @@ def already_there(pane, sw):
 
 
 def spill_state(pane, agent, st, acc):
-    """Where the spill rule stands with this agent, for the app: moved (at idle or at the
+    """Where the spill rule stands with this agent: moved (at idle or at the
     limit), waiting (and on what), can't move (and why), or None when it isn't involved."""
     sw = (acc.get("switch") or {}).get(pane) or {}
     if sw.get("reason") in ("spill", "limit"):
@@ -1845,18 +1783,6 @@ def cmd_new(args):
     return orch_new.main(args)
 
 
-def cmd_serve(args):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import orch_serve
-    return orch_serve.serve(args)
-
-
-def cmd_pair(args):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import orch_serve
-    return orch_serve.pair(args)
-
-
 def cmd_notify(args):
     emit("test", args.title, args.body, push=True)
     return 0
@@ -1961,7 +1887,7 @@ def main(argv=None):
                       help="print the account a new agent should start on (claude-acc N): the "
                            "spill target while the rule is active, else the default")
     acct.add_argument("--name", nargs=2, metavar=("N", "NAME"),
-                      help="a short name for account N in status and the phone app (default "
+                      help="a short name for account N in status (default "
                            "\"Acct N\"; \"\" resets it)")
     acct.add_argument("--json", action="store_true")
     acct.set_defaults(func=cmd_account)
@@ -1989,31 +1915,12 @@ def main(argv=None):
     nw.add_argument("--json", action="store_true")
     nw.set_defaults(func=cmd_new)
 
-    m = sub.add_parser("machine", help="show this machine's gaming flag, or set it")
-    m.add_argument("--gaming", choices=["on", "off"],
-                   help="on: the owner plays on this machine, the app says so and suggests "
-                        "another for a new orchestrator")
-    m.add_argument("--json", action="store_true")
-    m.set_defaults(func=cmd_machine)
-
     u = sub.add_parser("usage", help="account windows and tokens per agent")
     u.add_argument("action", nargs="?", choices=["capture"],
                    help="capture: read the statusline JSON on stdin (run by the statusline)")
     u.add_argument("--hours", type=float, default=24, help="period for agents (default 24)")
     u.add_argument("--json", action="store_true")
     u.set_defaults(func=cmd_usage)
-
-    sv = sub.add_parser("serve", help="the HTTP gateway for the owner's app, on the tailnet only")
-    sv.add_argument("--allow-self", action="store_true",
-                    help="also accept requests from this machine's own node (tests only)")
-    sv.set_defaults(func=cmd_serve)
-
-    pr = sub.add_parser("pair", help="create the gateway's pairing token and print it")
-    pr.add_argument("--allow", action="append", metavar="NODE",
-                    help="tailnet node allowed to call the gateway: its name or StableID "
-                         "(repeatable; replaces the list)")
-    pr.add_argument("--new", action="store_true", help="replace the token")
-    pr.set_defaults(func=cmd_pair)
 
     n = sub.add_parser("notify", help="send a test alert through the notify command")
     n.add_argument("title")

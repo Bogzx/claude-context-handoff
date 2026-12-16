@@ -52,11 +52,9 @@ Register-OrchTask 'orch-watchdog' 'orch watchdog: wake idle herdr orchestrators 
     (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)) `
     (New-ScheduledTaskSettingsSet @common -ExecutionTimeLimit (New-TimeSpan -Minutes 5))
 
-# The gateway starts at logon but not now: it needs `orch pair`, then Start-ScheduledTask orch-serve.
-# Before that `orch serve` exits 3 and stays stopped. A running one is restarted onto the new code.
-$wasRunning = (Get-ScheduledTask orch-serve -ErrorAction SilentlyContinue).State -eq 'Running'
-if ($wasRunning) { Stop-ScheduledTask orch-serve }
-Register-OrchTask 'orch-serve' "orch serve: the gateway for the owner's phone app, on the Tailscale IP only" 'serve' `
-    (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME") `
-    (New-ScheduledTaskSettingsSet @common -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1))
-if ($wasRunning) { Start-ScheduledTask orch-serve }
+# The phone app's gateway, which earlier versions installed, is gone (2026-12-16).
+if (Get-ScheduledTask orch-serve -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask orch-serve
+    Unregister-ScheduledTask orch-serve -Confirm:$false
+}
+Remove-Item (Join-Path $hooks 'orch_serve.py'), (Join-Path $hooks 'orch_push.py') -ErrorAction SilentlyContinue

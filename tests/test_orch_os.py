@@ -91,7 +91,6 @@ def test_this_process_can_be_read():
     me = os.getpid()
     assert orch_os.comm(me) and me in orch_os.pids()
     assert orch_os.parent(me) == os.getppid()
-    assert orch_os.running(me)
     os.environ["ORCH_OS_TEST"] = "x"
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "two words"],
                              env=dict(os.environ, ORCH_OS_TEST="seen"))
@@ -111,7 +110,7 @@ def test_this_process_can_be_read():
         child.kill()
         child.wait()
         del os.environ["ORCH_OS_TEST"]
-    assert not orch_os.running(child.pid) and orch_os.comm(child.pid) is None
+    assert orch_os.comm(child.pid) is None
 
 
 def test_children_and_names_are_found_also_through_cmd():
@@ -138,17 +137,6 @@ def test_children_and_names_are_found_also_through_cmd():
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(wrapped.pid)], capture_output=True,
                            check=False)
             wrapped.wait()
-
-
-def test_checking_a_process_does_not_signal_it():
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    try:
-        assert orch_os.running(child.pid)
-        time.sleep(0.2)
-        assert child.poll() is None
-    finally:
-        child.kill()
-        child.wait()
 
 
 def test_a_missing_process_has_no_parent_and_its_memory_raises():
