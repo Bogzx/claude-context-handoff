@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -40,6 +41,8 @@ ROOT = orch.ROOT
 STATE = ROOT / "discord.json"
 API = "https://discord.com/api/v10"
 TIMEOUT = 10  # seconds for one request
+RATE_TRIES = 5  # for one request that Discord's rate limit holds back
+RESEND = 60  # seconds after which a question that isn't in Discord is sent again
 LIMIT = 2000  # characters in a message
 QUESTION_CHARS = 600
 REPLY_CHARS = 1800  # of the orchestrator's last message
@@ -65,9 +68,9 @@ PROMPT = ("[Discord message {id}] The owner wrote to you through Discord: {text}
 
 
 class DiscordError(Exception):
-    def __init__(self, text, code=None):
+    def __init__(self, text, code=None, wait=0):
         super().__init__(text)
-        self.code = code
+        self.code, self.wait = code, wait  # wait: seconds, with a 429
 
 
 # --- settings and Discord ---------------------------------------------------------------------
@@ -82,8 +85,19 @@ def settings(env=None):
 
 
 def call(cfg, method, path, body=None, query=""):
-    """One request: the JSON answer (None for an empty one). Everything that goes wrong is a
-    DiscordError, 429 and a timeout too."""
+    """The JSON answer to a request (None for an empty one), after the waits that Discord's rate
+    limit asks for. Everything that goes wrong is a DiscordError."""
+    for _ in range(RATE_TRIES - 1):
+        try:
+            return call_once(cfg, method, path, body, query)
+        except DiscordError as e:
+            if e.code != 429 or e.wait > TIMEOUT:
+                raise
+            time.sleep(e.wait)
+    return call_once(cfg, method, path, body, query)
+
+
+def call_once(cfg, method, path, body, query):
     data = json.dumps(body).encode() if body is not None else b"" if method != "GET" else None
     request = urllib.request.Request(
         cfg["api"] + path + query, data=data, method=method,
@@ -94,10 +108,11 @@ def call(cfg, method, path, body=None, query=""):
             raw = answer.read()
     except urllib.error.HTTPError as e:
         try:
-            detail = json.loads(e.read()).get("message") or ""
-        except (OSError, ValueError, AttributeError):
-            detail = ""
-        raise DiscordError(f"{method} {path}: HTTP {e.code} {detail}".strip(), e.code)
+            answer = json.loads(e.read())
+            detail, wait = answer.get("message") or "", float(answer.get("retry_after") or 1)
+        except (OSError, TypeError, ValueError, AttributeError):
+            detail, wait = "", 1
+        raise DiscordError(f"{method} {path}: HTTP {e.code} {detail}".strip(), e.code, wait)
     except (OSError, HTTPException, ValueError) as e:  # a timeout is an OSError
         raise DiscordError(f"{method} {path}: {e}")
     return json.loads(raw) if raw else None
@@ -194,6 +209,16 @@ def thread_of(cfg, run):
         return state["threads"][key]["id"]
 
 
+def forget(key, tid):
+    """The thread is closed, or the owner deleted it."""
+    def change(s):
+        s["threads"].pop(key, None)
+        s["seen"].pop(tid, None)
+        s["questions"] = {q: e for q, e in s["questions"].items() if e["channel"] != tid}
+        s["inbox"] = [e for e in s["inbox"] if e["where"] != tid]
+    update(change)
+
+
 # --- sending ----------------------------------------------------------------------------------
 
 def notify(event):
@@ -239,10 +264,30 @@ def send(cfg, event):
     run = orch.run_of(event["pane"])[0] if event.get("pane") else None
     where = thread_of(cfg, run) if run else cfg["channel"]
     text = question_text(event) if event["kind"] == "ask" else alert_text(cfg, event)
-    sent = post(cfg, where, f"<@{cfg['user']}> " + text, ping=True)
+    text, nonce = f"<@{cfg['user']}> " + text, event.get("id")  # nonce: a question comes once
+    try:
+        sent = post(cfg, where, text, ping=True, nonce=nonce)
+    except DiscordError as e:
+        if not run or e.code != 404:
+            raise
+        forget(run_key(run), where)  # the owner deleted the thread: open another
+        where = thread_of(cfg, run)
+        sent = post(cfg, where, text, ping=True, nonce=nonce)
     if event["kind"] == "ask":
         update(lambda s: s["questions"].update({event["id"]: {"channel": where,
                                                               "message": sent["id"]}}))
+
+
+def resend(cfg, run):
+    """Send the run's open questions that never got to Discord."""
+    known = read()["questions"]
+    for q in run.get("questions") or []:
+        if (q.get("id") and q["id"] not in known and not q.get("answered")
+                and orch.now() - q["time"] > RESEND):
+            pane = q.get("pane") or run["orchestrator"]
+            send(cfg, dict(q, kind="ask", pane=pane, body=q["text"],
+                           question=q["text"][:QUESTION_CHARS],
+                           title=f"Question from {pane} on {cfg['machine']}"))
 
 
 # --- what the owner wrote ---------------------------------------------------------------------
@@ -322,19 +367,25 @@ def entries_for(cfg, m, tid, key, channel, state):
                  text=PROMPT.format(id=m["id"], text=text))]
 
 
-def read_source(cfg, tid, key, channel):
+def read_source(cfg, tid, key, channel, ended=False):
     """Take in what the owner wrote since the last look: the cursor moves in the same save that
     adds what there is to do, so a message is taken in once."""
     after = read()["seen"].get(tid) or tid
     if channel:
         after = str(max(int(after), int(snowflake(orch.now() - CHANNEL_AGE))))
     while True:
-        page = call(cfg, "GET", f"/channels/{tid}/messages", query=f"?after={after}&limit=100")
+        try:
+            page = call(cfg, "GET", f"/channels/{tid}/messages", query=f"?after={after}&limit=100")
+        except DiscordError as e:
+            if channel or e.code != 404:
+                raise
+            return forget(key, tid)  # deleted: the next alert or look opens another
         page = sorted(page or [], key=lambda m: int(m["id"]))
         if not page:
             return
         state = read()
-        found = [e for m in page for e in entries_for(cfg, m, tid, key, channel, state)]
+        found = [e for m in page for e in entries_for(cfg, m, tid, None if ended else key, channel,
+                                                      state)]
 
         def take(s, found=found, last=page[-1]["id"]):
             s["inbox"].extend(found)
@@ -512,13 +563,7 @@ def settle(cfg, runs, errors):
 def close(cfg, key, tid):
     post(cfg, tid, CLOSING, nonce=tid)
     call(cfg, "PATCH", f"/channels/{tid}", {"archived": True})
-
-    def forget(s):
-        s["threads"].pop(key, None)
-        s["seen"].pop(tid, None)
-        s["questions"] = {q: e for q, e in s["questions"].items() if e["channel"] != tid}
-        s["inbox"] = [e for e in s["inbox"] if e["where"] != tid]
-    update(forget)
+    forget(key, tid)
 
 
 def report(cfg, errors):
@@ -549,7 +594,9 @@ def poll(cfg):
         if runs or outside:
             sources.append((cfg["channel"], None, True))
         for tid, key, channel in sources:
-            attempt(errors, read_source, cfg, tid, key if key in runs else None, channel)
+            attempt(errors, read_source, cfg, tid, key, channel, key not in runs)
+        for run in runs.values():
+            attempt(errors, resend, cfg, run)
         settle(cfg, runs, errors)
         state = read()
         for key, e in state["threads"].items():

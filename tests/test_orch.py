@@ -873,6 +873,7 @@ def test_attempts_that_die_without_a_word_count_and_end_in_an_alert(world, faile
 
     assert [json.loads(c[-1])["tries"] for c in failed.spawned] == [1, 2]  # the third try is the last
     [event] = [e for e in world.events() if e["kind"] == "respawn-failed"]
+    assert event["final"] is True  # orch_discord sends it
     assert "needs you" in event["body"] and json.loads(failed.path.read_text())["tries"] == 3
 
 

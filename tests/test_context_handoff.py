@@ -1423,6 +1423,7 @@ def test_a_retry_notices_a_clear_while_it_waits(hook, takeover, herdr_stub, monk
     calls, _ = herdr_stub
     monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
     monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+    monkeypatch.setattr(hook.os, "kill", lambda *a: None)  # its pid is this process
     stub = Path(hook.shutil.which("herdr"))
 
     def sleep(seconds):  # the user runs /clear in leave()'s first pause

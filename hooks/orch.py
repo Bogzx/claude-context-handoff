@@ -1006,7 +1006,7 @@ def retry_takeovers(ags, dry_run):
         if spent:
             emit("respawn-failed", "Handoff respawn failed",
                  f"{rec['pane']}: its takeover ended {rec['tries']} times without finishing, so it "
-                 f"needs you; handoff in {rec['dir']}", rec["pane"], push=True)
+                 f"needs you; handoff in {rec['dir']}", rec["pane"], push=True, final=True)
         if step == "go":
             orch_os.spawn_detached([sys.executable, str(HOOK), "--respawn",
                                     json.dumps(dict(rec, retry=True))], stdin=subprocess.DEVNULL,

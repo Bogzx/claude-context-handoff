@@ -24,11 +24,13 @@ Sending
   `run-ended`, `spill` and a failure the watchdog will retry.
 - AC3. Discord being down, slow or refusing never fails or blocks the command that alerts: 10 seconds at most, and the
   error goes to `events.jsonl` as `discord-failed`, without the token. A poll that keeps failing logs one such event until
-  it works again.
+  it works again. A send waits for Discord's rate limit, and a run's open question that never got there is sent by a later
+  poll, once.
 - AC4. An alert pings the owner and nobody else, whatever its text holds.
 - AC5. A run's thread opens with its first alert or at the first poll that sees the run, whichever comes first, so there is
   always one to write in. A takeover keeps it and a new run gets a new one. When the run ends, the thread says that it is
-  over and that nobody reads it any more, and is archived. An alert from outside a run goes to the channel, with machine and pane.
+  over and that nobody reads it any more, and is archived. A thread that the owner deleted is opened
+  again. An alert from outside a run goes to the channel, with machine and pane.
 
 Answering
 - AC6. Only messages from the owner's user id count. Everything else is ignored.

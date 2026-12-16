@@ -83,7 +83,7 @@ class Discord:
                         code, out = 403, {"message": "error code: 1010"}
                     else:
                         failed = fake.status_for(self.command, url.path)
-                        code, out = ((failed, {"message": "broken"}) if failed else
+                        code, out = ((failed, {"message": "broken", "retry_after": 0.01}) if failed else
                                      fake.answer(self.command, url.path, parse_qs(url.query), body))
                 data = b"" if out is None else json.dumps(out).encode()
                 try:
@@ -141,6 +141,8 @@ class Discord:
                 found = [m for m in found if int(m["id"]) > int(query["after"][0])]
                 found = found[:int(query.get("limit", ["50"])[0])]
             return 200, found[::-1][:int(query.get("limit", ["50"])[0])]
+        if not rest and method == "DELETE":
+            return 200, self.channels.pop(channel)
         if rest == ["messages"] and method == "POST":
             if not body.get("content") or len(body["content"]) > 2000:
                 return 400, {"message": "Invalid Form Body", "code": 50035}
@@ -411,6 +413,56 @@ def test_a_failed_send_is_logged_without_the_token(box, discord, thread, capsys)
     seen = [p.read_text() for p in box.root.rglob("*") if p.is_file()] + [out.out, out.err]
     seen += [json.dumps(s) for s in box.spawned]  # the command lines and what they printed
     assert TOKEN not in "".join(seen)
+
+
+def test_an_alert_waits_for_the_rate_limit(box, discord, thread):  # AC3
+    """2026-12-16: 83 of 108 alerts were lost to it."""
+    left = [429, 429]
+    discord.status_for = lambda method, path: left.pop() if left and method == "POST" else None
+    box.run("ask", "OK?")
+    assert "OK?" in discord.sent(thread)[-1]["content"] and box.events("discord-failed") == []
+
+
+def test_a_question_that_could_not_be_sent_is_sent_later_once(box, discord, thread):  # AC3
+    discord.status_for = lambda method, path: 500 if method == "POST" else None
+    box.run("ask", "OK?", "--option", "Yes", "--option", "No")
+    box.run("ask", "Answered at the desk?")
+    box.run("answer", box.questions()[1]["id"], "yes")
+    discord.status_for = lambda method, path: None
+    box.poll()
+    assert not [m for m in discord.sent(thread) if "OK?" in m["content"]]  # its send may still run
+
+    box.t += 2 * MINUTE
+    box.poll()
+    box.poll()
+
+    [message] = [m for m in discord.sent(thread) if "OK?" in m["content"]]
+    assert f"<@{OWNER}>" in message["content"]
+    assert not [m for m in discord.sent(thread) if "at the desk" in m["content"]]
+    discord.say(thread, "1", reply_to=message["id"])
+    box.poll()
+    assert box.questions()[0]["answer"] == "Yes"
+
+
+@pytest.mark.parametrize("seen_by", ["an alert", "a poll"])
+def test_a_thread_the_owner_deleted_is_opened_again(box, discord, thread, seen_by):  # AC5
+    discord.answer("DELETE", f"/channels/{thread}", {}, None)
+    if seen_by == "a poll":
+        box.poll()
+        box.poll()
+    box.run("ask", "Still there?")
+    [new] = discord.threads()
+    assert new["id"] != thread and "Still there?" in discord.sent(new["id"])[-1]["content"]
+
+
+def test_a_deleted_thread_of_a_run_that_ended_is_forgotten(box, discord, thread):  # AC5, AC19
+    discord.answer("DELETE", f"/channels/{thread}", {}, None)
+    box.run("run", "stop")
+    box.poll()
+    box.poll()
+    asked = len(discord.requests)
+    box.poll()
+    assert len(discord.requests) == asked
 
 
 def test_without_settings_nothing_is_sent(box, discord):
