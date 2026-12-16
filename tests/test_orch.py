@@ -720,6 +720,161 @@ def test_watchdog_without_runs_does_nothing(world):
     assert world.prompts == [] and world.events() == []
 
 
+# --- failed takeovers -------------------------------------------------------------------------
+
+@pytest.fixture
+def failed(world, monkeypatch):
+    """A takeover that failed in W1; `failed.spawned` gets the retries, `failed.shell` is what
+    herdr says of the pane: free, busy or gone."""
+    lineage = world.root / "proj" / "w1-p1-x"
+    lineage.mkdir(parents=True)
+    (lineage / "handoff.md").write_text("STATE")
+    spawned = []
+    monkeypatch.setattr(world.orch.orch_os, "spawn_detached", lambda cmd, **kw: spawned.append(cmd))
+    monkeypatch.setattr(world.orch, "is_claude", lambda pid: pid == 77)
+
+    class Failed:
+        path = world.root / "takeovers" / "w1-p1.json"
+        shell = "free"
+
+        def write(self, **fields):
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(dict(
+                {"pane": W1, "pid": 5, "dir": str(lineage), "session": f"s-{W1}", "saved": None,
+                 "tries": 1, "failed": world.t - 60, "name": "builder"}, **fields)))
+
+        def consumed(self, **fields):
+            (lineage / "handoff.md").rename(lineage / "gen-01.md")
+            self.write(saved=str(lineage / "gen-01.md"), **fields)
+
+        def lineage_of(self, session):
+            state = world.root / "state" / f"{session}.json"
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text(json.dumps({"dir": str(lineage)}))
+    f = Failed()
+    f.spawned, f.lineage = spawned, lineage
+    monkeypatch.setattr(world.orch, "shell_in", lambda pane: f.shell)
+    return f
+
+
+def test_the_watchdog_retries_a_failed_takeover_in_a_free_pane_once_at_a_time(world, failed):
+    failed.write()
+
+    world.run("watchdog")
+    world.t += 300
+    world.run("watchdog")  # the first retry is still at it
+
+    [command] = failed.spawned
+    job = json.loads(command[-1])
+    assert command[-2] == "--respawn" and job["retry"] is True and job["tries"] == 1
+    assert json.loads(failed.path.read_text())["trying"] == T0
+    world.t += world.orch.RETRY_BUSY
+    world.run("watchdog")  # it died without a word
+    assert len(failed.spawned) == 2
+
+
+def test_a_dry_run_only_says_it_would_retry(world, failed, capsys):
+    failed.write()
+    world.run("watchdog", "--dry-run")
+    assert failed.spawned == [] and "would retry the takeover" in capsys.readouterr().out
+    assert "trying" not in json.loads(failed.path.read_text())
+
+
+def test_a_retry_waits_while_something_runs_in_the_pane(world, failed):
+    failed.write()
+    failed.shell = "busy"
+    world.run("watchdog")
+    assert failed.spawned == [] and failed.path.exists()
+
+
+def test_a_new_agent_that_never_got_its_prompt_is_prompted(world, failed):
+    failed.consumed()
+    world.agent(W1, "idle", session="new")
+    failed.lineage_of("new")
+    world.run("watchdog")
+    assert len(failed.spawned) == 1
+
+
+def test_a_new_agent_at_a_dialog_is_waited_for(world, failed):
+    failed.consumed()
+    world.agent(W1, "blocked", session="new")
+    world.run("watchdog")
+    assert failed.spawned == [] and failed.path.exists()
+
+
+def test_an_old_agent_that_would_not_exit_is_tried_again_when_idle(world, failed):
+    failed.write(pid=77)
+    world.agent(W1, "idle")
+    world.run("watchdog")
+    assert len(failed.spawned) == 1
+
+
+def drop_spent(world, f):
+    f.write(tries=3)
+
+
+def drop_old(world, f):
+    f.write(failed=world.t - 25 * 3600)
+
+
+def drop_read(world, f):  # after /clear, which took the handoff
+    f.write()
+    (f.lineage / "handoff.md").unlink()
+
+
+def drop_gone(world, f):
+    f.write()
+    f.shell = "gone"
+
+
+def drop_reopened(world, f):  # by the user: its own turn end takes over
+    f.write()
+    world.agent(W1, "idle")
+
+
+def drop_stranger(world, f):
+    f.consumed()
+    world.agent(W1, "idle", session="other")
+
+
+def drop_at_work(world, f):  # someone prompted it
+    f.consumed()
+    world.agent(W1, "working", session="new")
+    f.lineage_of("new")
+
+
+def drop_worked(world, f):
+    f.consumed()
+    world.agent(W1, "idle", session="new")
+    f.lineage_of("new")
+    world.turn_end(W1, session="new")
+
+
+@pytest.mark.parametrize("setup", [drop_spent, drop_old, drop_read, drop_gone, drop_reopened,
+                                   drop_stranger, drop_at_work, drop_worked])
+def test_a_takeover_that_needs_no_retry_is_dropped(world, failed, setup):
+    setup(world, failed)
+    world.run("watchdog")
+    assert failed.spawned == [] and not failed.path.exists()
+
+
+def test_the_lead_gets_no_nudge_while_its_takeover_is_retried(world, failed):
+    start_run(world)
+    failed.consumed()
+    rec = dict(json.loads(failed.path.read_text()), pane=BOSS)
+    failed.path.write_text(json.dumps(rec))
+    failed.lineage_of(f"s-{BOSS}")
+    world.agent(W1, "idle")
+    world.turn_end(W1, ago=3600)
+    world.run("watchdog")
+    assert len(failed.spawned) == 1 and world.prompts == []
+
+
+def test_the_watchdogs_unit_lets_a_retry_outlive_it():
+    unit = (ORCH.parent.parent / "systemd" / "orch-watchdog.service").read_text()
+    assert "KillMode=process" in unit  # by default systemd ends what a oneshot unit leaves
+
+
 # --- owner ------------------------------------------------------------------------------------
 
 def test_ask_pushes_the_question_and_logs_it(world, tmp_path, monkeypatch, capsys):

@@ -7,3 +7,5 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env python3 %h/.claude/hooks/orch.py watchdog
 Nice=10
 TimeoutStartSec=300
+# A takeover it retries goes on after it; by default systemd would end that with the unit.
+KillMode=process

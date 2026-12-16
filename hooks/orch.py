@@ -15,7 +15,7 @@ at every turn end (background tasks still running, last message). From those two
   orch watchdog   run every 5 minutes by a systemd user timer (a scheduled task on Windows),
                   outside any Claude session:
                   prompts an idle orchestrator whose workers sit idle, and alerts the owner
-                  when it is gone, blocked or not acting.
+                  when it is gone, blocked or not acting. It also retries failed takeovers.
   orch account    which Claude account (claude-acc N) an agent runs on, and switching it: now,
                   when it is next idle (the watchdog does it) or at its next handoff.
   orch usage      account windows from the statusline and tokens per agent (orch_usage.py).
@@ -74,6 +74,9 @@ STOPPED = {"limit": "stopped at its usage limit",
 PROC = Path("/proc")
 SMALL_CONTEXT = 60_000  # a switching agent with less context is resumed, not handed off
 HANDOFF_WAIT = 30 * 60  # a switch handoff not written by then: resume the agent instead
+TAKEOVER_TRIES = 3  # as in context-handoff.py
+RETRY_BUSY = 50 * 60  # a retry takes at most this long: 30 min for a working agent, 15 at a dialog
+RETRY_FOR = 24 * 3600  # a failed takeover is worth retrying this long
 SWITCH_BUDGET = 200  # seconds of resumes per watchdog pass (its unit times out at 300)
 
 
@@ -905,6 +908,65 @@ def cmd_wait(args):
         sleep(args.poll)
 
 
+def shell_in(pane):
+    """"free" when the pane's shell waits for a command, "busy" when something runs in it, "gone"
+    when there is no such pane, None when herdr doesn't say."""
+    try:
+        out = herdr("pane", "process-info", "--pane", pane, timeout=20)
+        if "pane_not_found" in out.stdout + out.stderr:
+            return "gone"
+        info = json.loads(out.stdout)["result"]["process_info"]
+        return "free" if info["foreground_process_group_id"] == info["shell_pid"] else "busy"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def retry_step(rec, agent, at):
+    """What to do about a failed takeover (context-handoff.py keeps it): "go", "wait" or "drop"."""
+    pane, saved = rec["pane"], rec.get("saved")
+    if ((rec.get("tries") or 0) >= TAKEOVER_TRIES or at - (rec.get("failed") or 0) > RETRY_FOR
+            or not Path(saved or Path(rec["dir"]) / "handoff.md").exists()):
+        return "drop"
+    if not agent:
+        return {"free": "go", "gone": "drop"}.get(shell_in(pane), "wait")
+    if agent.get("agent_status") == "blocked" or not_typable(pane):
+        return "wait"
+    session = (agent.get("agent_session") or {}).get("value")
+    idle = agent.get("agent_status") in ("idle", "done")
+    if not saved:  # the old agent, which wouldn't exit; one the user reopened has its turn end
+        return "go" if idle and session == rec.get("session") and is_claude(rec["pid"]) else "drop"
+    ours = load(ROOT / "state" / f"{session}.json").get("dir") == rec["dir"]
+    turn = status_of(pane)
+    worked = turn.get("session") == session and turn.get("event") == "Stop"
+    return "go" if ours and idle and not worked else "drop"
+
+
+def retry_takeovers(ags, dry_run):
+    """Watchdog: start failed takeovers again, detached. Returns the panes where one is under way."""
+    at, busy = now(), set()
+    for path in sorted((ROOT / "takeovers").glob("*.json")):
+        rec = load(path)
+        if not rec.get("pane"):
+            continue
+        if rec.get("trying") and at - rec["trying"] < RETRY_BUSY:
+            busy.add(rec["pane"])
+            continue
+        step = retry_step(rec, ags.get(rec["pane"]), at)
+        if step == "go":
+            busy.add(rec["pane"])
+        if dry_run:
+            if step == "go":
+                print(f"would retry the takeover in {rec['pane']}")
+        elif step == "go":
+            save(path, dict(rec, trying=at))
+            orch_os.spawn_detached([sys.executable, str(HOOK), "--respawn",
+                                    json.dumps(dict(rec, retry=True))], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif step == "drop":
+            path.unlink(missing_ok=True)
+    return busy
+
+
 def nudge_reasons(run, ags, at, ws):
     """Why the run's idle orchestrator should act now (empty when it shouldn't)."""
     orch = run["orchestrator"]
@@ -976,6 +1038,7 @@ def cmd_watchdog(args):
     ags = agents()
     if ags is None:
         return 0  # herdr is down; there is nothing to prompt
+    retried = retry_takeovers(ags, args.dry_run)
     claudes = pane_claudes()
     spill_pass(ags, claudes, args.dry_run)
     idle_switches(ags, claudes, args.dry_run)
@@ -996,6 +1059,8 @@ def cmd_watchdog(args):
                  f"reached {clock(run['until'], True)}; {run.get('goal', '')}", orch, push=True)
             state.pop(orch, None)
             continue
+        if orch in retried:
+            continue  # its next prompt is the takeover's
         agent = ags.get(orch)
         status = agent.get("agent_status") if agent else "missing"
         v = view(orch, agent, None, at)

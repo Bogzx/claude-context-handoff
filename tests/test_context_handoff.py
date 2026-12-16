@@ -58,7 +58,7 @@ elif args[:2] == ["agent", "read"]:
         st["dialog"] = st["reads"] <= cfg.get("answer_after", 10 ** 9)
     print(cfg["screen"] if st.get("dialog") else "")
 elif args[:2] == ["pane", "run"]:
-    st["phase"] = "new"
+    st["phase"] = "gone" if cfg.get("launch_fails") else "new"
     st["new"] = cfg.get("new", st["new"])
     st["dialog"] = bool(cfg.get("screen"))
 path.write_text(json.dumps(st))
@@ -249,6 +249,65 @@ def test_stop_blocks_when_the_list_was_never_filled(hook, run):
     write_handoff(lineage)
 
     assert "in-force.md is empty" in run("Stop", tokens=450_000)["reason"]
+
+
+OWNERS = """- D1 2026-12-14 ~06:00 UTC, user: "under 50 is fine, but rarely".
+- D2. Owner, 2026-12-14 09:20 UTC, answering, verbatim: "2 yes". More than one check may run.
+- **D3** 2026-12-14 09:30, the user (Alex): "no temporary fixes".
+- D4 2026-12-14 09:40, owner via orchestrator: "plain words".
+- D5 2026-12-14 09:50, agent: asked the user for nothing, see D1 and D2.
+- D6 2026-12-14 10:00, orchestrator: "the owner is away".
+"""
+
+
+def test_stop_blocks_when_a_decision_of_the_user_is_neither_listed_nor_ended(hook, run):
+    """2026-12-16: the first list made from an old log left out two standing permissions, and
+    that a later entry mentioned one in passing hid nothing."""
+    run("PostToolUse", tokens=450_000)
+    [lineage] = lineages(hook)
+    append(lineage / "decisions.md", OWNERS)
+    append(lineage / hook.IN_FORCE, "- D4 (user): plain words.\n- D5 (agent): x\n")
+    write_handoff(lineage)
+
+    reason = run("Stop", tokens=450_000)["reason"]
+
+    assert "D1, D2, D3 are the user's" in reason
+    assert run("Stop", tokens=450_000) is None  # asked once
+
+
+@pytest.mark.parametrize("ends", [
+    "- D7 agent: no longer in force: D1, D2 and D3, the run is over.\n",
+    "- D7 user: \"new rules\". Replaces D1, D2, D3.\n- D8 agent: superseded D7.\n",
+])
+def test_an_entry_that_ends_the_users_decisions_accounts_for_them(hook, run, ends):
+    run("PostToolUse", tokens=450_000)
+    [lineage] = lineages(hook)
+    append(lineage / "decisions.md", OWNERS + ends)
+    append(lineage / hook.IN_FORCE, "- D4 (user): plain words.\n")
+
+    assert hook.log_problem(lineage) is None
+
+
+def test_one_line_may_hold_several_decisions(hook, run):
+    run("PostToolUse", tokens=450_000)
+    [lineage] = lineages(hook)
+    append(lineage / "decisions.md", OWNERS)
+    append(lineage / hook.IN_FORCE, "- D1/D2 and D3, D4 (user): all four.\n")
+
+    assert hook.log_problem(lineage) is None
+
+
+def test_every_line_of_the_list_has_its_number(hook, run):
+    """Without one, nothing notices when the line disappears."""
+    run("PostToolUse", tokens=450_000)
+    [lineage] = lineages(hook)
+    append(lineage / "decisions.md", "- D1 2026-12-14, agent: a.\n")
+    append(lineage / hook.IN_FORCE, "## The user's\n- D1 a\n  wrapped\n"
+                                    "- User, 2026-11-06: crypto only for launch.\n")
+
+    problem = hook.log_problem(lineage)
+
+    assert "1 line" in problem and "crypto only for launch" in problem
 
 
 def test_a_list_emptied_on_purpose_says_so_and_is_not_asked_about_again(hook, run):
@@ -1066,6 +1125,140 @@ def test_a_takeover_types_no_shell_line_into_a_pane_that_keeps_its_agent(hook, t
     events = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
     assert [e["kind"] for e in events] == ["respawn-failed"]
     assert "nothing typed" in events[0]["body"]
+
+
+def record_of(hook):
+    path = hook.takeover_path(PANE)
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def pane_is(tmp_path, phase, new="idle"):
+    (tmp_path / "bin" / "state.json").write_text(json.dumps({"phase": phase, "new": new}))
+
+
+def test_a_failed_exit_is_kept_for_a_retry_and_the_next_turn_end_tries_again(hook, takeover,
+                                                                            herdr_stub):
+    _, configure = herdr_stub
+    configure(stays=True)
+
+    assert hook.respawn(takeover.job) is False
+
+    kept = record_of(hook)
+    assert kept["saved"] is None and kept["tries"] == 1 and kept["name"] == "w1"
+    assert kept["dir"] == takeover.job["dir"] and kept["failed"] and not kept.get("trying")
+    assert "respawned" not in json.loads(takeover.state.read_text())
+    log = (hook.ROOT / "respawn.log").read_text()
+    assert "session s1" in log and "idle" in log  # what held the pane
+
+
+def test_a_retry_finds_the_pane_free_and_finishes_the_takeover(hook, takeover, herdr_stub,
+                                                               tmp_path):
+    calls, configure = herdr_stub
+    configure(stays=True)
+    hook.respawn(takeover.job)
+    configure()
+    pane_is(tmp_path, "gone")  # herdr let go of it later
+    before = len(calls())
+
+    assert hook.respawn(dict(record_of(hook), retry=True)) is True
+
+    after = calls()[before:]
+    assert ["agent", "prompt", PANE, "/exit"] not in after
+    assert [c[:2] for c in after if c[:2] == ["pane", "run"]] == [["pane", "run"]]
+    assert ["agent", "rename", PANE, "w1"] in after
+    assert (Path(takeover.job["dir"]) / "gen-01.md").exists() and record_of(hook) is None
+
+
+def test_a_retry_after_a_failed_launch_consumes_the_handoff_once(hook, takeover, herdr_stub,
+                                                                 monkeypatch):
+    calls, configure = herdr_stub
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock.__setitem__(0, clock[0] + 5) or clock[0])
+    configure(launch_fails=True)
+    assert hook.respawn(takeover.job) is False
+    lineage = Path(takeover.job["dir"])
+    assert record_of(hook)["saved"] == str(lineage / "gen-01.md")
+    configure()
+
+    assert hook.respawn(dict(record_of(hook), retry=True)) is True
+
+    assert [p.name for p in lineage.glob("gen-*.md")] == ["gen-01.md"]
+    assert (lineage / "decisions.md").read_text().count("## Generation 2") == 1
+    assert str(lineage / "gen-01.md") in prompts(calls)[-1] and record_of(hook) is None
+
+
+def test_a_retry_prompts_a_new_agent_that_is_up_and_starts_no_second_one(hook, takeover,
+                                                                        herdr_stub):
+    calls, configure = herdr_stub
+    configure(prompt_starts=False)
+    assert hook.respawn(takeover.job) is False
+    configure()
+    before = len(calls())
+
+    assert hook.respawn(dict(record_of(hook), retry=True)) is True
+
+    after = [c[:2] for c in calls()[before:]]
+    assert ["pane", "run"] not in after and after.count(["agent", "prompt"]) == 1
+
+
+def test_a_retry_types_nothing_when_someone_started_an_agent_there(hook, takeover, herdr_stub,
+                                                                  tmp_path):
+    calls, _ = herdr_stub
+    pane_is(tmp_path, "new")  # not ours: the handoff was never consumed
+
+    assert hook.respawn(dict(takeover.job, retry=True, name="w1", saved=None, tries=1)) is False
+
+    assert typed(calls) == [] and (Path(takeover.job["dir"]) / "handoff.md").exists()
+
+
+def test_the_third_failure_is_the_last(hook, takeover, herdr_stub):
+    _, configure = herdr_stub
+    configure(stays=True)
+
+    hook.respawn(dict(takeover.job, tries=hook.TAKEOVER_TRIES - 1))
+
+    assert record_of(hook)["tries"] == hook.TAKEOVER_TRIES
+    assert "respawned" in json.loads(takeover.state.read_text())  # no turn end tries again
+
+
+def test_a_takeover_from_the_next_turn_end_counts_on_from_the_failure(hook, takeover, monkeypatch):
+    monkeypatch.setenv("HERDR_PANE_ID", PANE)
+    monkeypatch.setattr(hook, "claude_pid", os.getpid)
+    started = []
+    monkeypatch.setattr(hook.subprocess, "Popen", lambda args, **kw: started.append(args))
+    path = hook.takeover_path(PANE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dict(takeover.job, tries=2)))
+
+    hook.start_respawn({"session_id": "s1"}, Path(takeover.job["dir"]), "claude-opus-5-5")
+    hook.start_respawn({"session_id": "s1"}, Path("another lineage"), "claude-opus-5-5")
+
+    assert [json.loads(a[-1])["tries"] for a in started] == [2, 0]
+    assert not path.exists()  # the new attempt replaces the watchdog's
+
+
+def test_a_failed_account_switch_leaves_no_takeover_to_retry(hook, switch, herdr_stub):
+    _, configure = herdr_stub
+    configure(stays=True)
+
+    assert hook.respawn(switch[0]) is False
+
+    assert record_of(hook) is None
+
+
+def test_a_retry_never_signals_a_claude_of_another_pane(hook, takeover, herdr_stub, tmp_path,
+                                                        monkeypatch):
+    """Hours later the old agent's pid can be someone else's."""
+    calls, _ = herdr_stub
+    pane_is(tmp_path, "gone")
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": "w9:p9"})
+    killed = []
+    monkeypatch.setattr(hook.os, "kill", lambda *a: killed.append(a))
+
+    assert hook.respawn(dict(takeover.job, retry=True, name="w1", tries=1)) is True
+
+    assert killed == [] and ["agent", "prompt", PANE, "/exit"] not in calls()
 
 
 def test_a_takeover_holds_its_prompt_while_the_new_agent_shows_the_agents_view(

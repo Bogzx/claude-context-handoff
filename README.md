@@ -73,6 +73,24 @@ Every takeover is logged in `~/.claude/handoffs/respawn.log` and `events.jsonl`.
 raises a herdr notification and goes to the owner's notify command (see [Alerts](#alerts)). A postponed takeover is
 logged as `postponed: <why>`.
 
+### Failed takeovers
+
+Fewer than 1 takeover in 100 fails, but until 2026-12-16 a failed one never ran again: one orchestrator pane was silent for
+3.5 hours. Now the job is kept in `~/.claude/handoffs/takeovers/<pane>.json`, and `orch watchdog` goes on from where it
+stopped:
+
+- the pane is empty and its shell waits for a command: it starts the new agent;
+- the new agent is up but never got its prompt: it sends the prompt;
+- the old agent would not exit and is idle: it tries the whole takeover again.
+
+It waits while something else runs in the pane or a dialog is open. It drops the job when there is nothing left to do:
+someone else's agent is in the pane, the new agent has worked already, the handoff was read by a `/clear`, or 24 hours
+have passed. A session that the user opened again takes over at its next turn end. After three failures in a row it is
+left to the owner; each failure alerts and says which try it was and what was in the pane.
+
+The watchdog's systemd unit has `KillMode=process`, because by default systemd would end the retry with the unit. On
+Windows a pane without an agent is only retried if herdr reports its foreground process group; that is not tested.
+
 ### Claude Code's agents view
 
 The left arrow on an empty prompt moves the conversation to a background session and turns the pane into Claude
@@ -126,7 +144,10 @@ Now each piece of work gets a lineage folder, and its decisions go in `decisions
   `.in-force.sealed`).
 - When the handoff is written, the Stop is blocked once if the log no longer starts with that copy (entries were
   edited or removed) or has nothing new since it, and tells the agent to restore the entries or add this session's.
-  The same block covers the list: never filled, over its limit, or missing a decision that no new entry names.
+  The same block covers the list: never filled, over its limit, missing a decision that no new entry names, missing a
+  decision of the user that no entry ends ("no longer in force: D3", "replaces D3"), or holding a line without a
+  D-number. The last two came from the first list made out of an old log (2026-12-16): it had lost two of the user's
+  standing permissions, and nothing noticed. Whose decision an entry is comes from the first name in it, "user" or "owner".
 
 Which lineage a session belongs to:
 
@@ -445,6 +466,7 @@ All under `~/.claude/handoffs/`:
   - `in-force.md`: the decisions that still bind, and `.in-force.sealed`, its copy as of the last handoff.
 - `state/<session-id>.json`: per-session lineage and stage timestamps (`dir`, `soft`, `urgent`, `stop_*`,
   `respawned`). Files older than 7 days are deleted.
+- `takeovers/<pane>.json`: a failed takeover that the watchdog retries.
 - `respawn.log`: takeovers, postponements and failures.
 - `agents/<pane>.json`: each herdr agent's latest turn end (session, background tasks, last message, account, pid,
   relaunch flags) and its latest `report`.
