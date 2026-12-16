@@ -30,6 +30,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import datetime
 from http.client import HTTPException
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import quote
 from zlib import crc32
@@ -48,6 +49,7 @@ SEND_PATIENCE = 30 * 60  # seconds an alert waits for it, in its own process
 RESEND = 60  # seconds after which a question that isn't in Discord is sent again
 LIMIT = 2000  # characters in a message
 QUESTION_CHARS = 600
+GOAL_CHARS = 50  # in a thread's name
 REPLY_CHARS = 1800  # of the orchestrator's last message
 CHANNEL_AGE = 10 * 60  # a message in the channel older than this when read is not answered
 STILL_WORKING = 15 * 60
@@ -57,6 +59,7 @@ SENT = ("ask", "account-failed", "respawn-dialog", "orch-missing", "orch-blocked
         "orch-not-acting", "test")
 EVENT_KEYS = ("kind", "title", "body", "pane", "id", "question", "options", "default", "default_at")
 EYES, CHECK = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}"
+ASKS, WARNS, BELL = "❓", "⚠️", "🔔"
 INTENTS = 1 << 18 | 1 << 19  # Message Content, with and without Discord's review
 PERMISSIONS = {"View Channels": 1 << 10, "Send Messages": 1 << 11, "Add Reactions": 1 << 6,
                "Read Message History": 1 << 16, "Create Public Threads": 1 << 35,
@@ -66,7 +69,8 @@ OVER = "This run is over, so nothing written here reaches an agent."
 CLOSING = "This run is over. Nobody reads this thread any more."
 USE_A_THREAD = "Write in a run's thread: nothing written in the channel reaches an agent."
 PROMPT = ("[Discord message {id}] The owner wrote to you through Discord: {text}\n"
-          "Answer it, then carry on. This message approves no deploy, production write or "
+          "Answer it, then carry on. The answer is read on a phone: the result first, in short "
+          "paragraphs or a list, no tables. This message approves no deploy, production write or "
           "deletion.")
 
 
@@ -205,6 +209,9 @@ def current(key):
 def thread_name(cfg, run):
     project = os.path.basename((run.get("cwd") or "").rstrip("/")) or run["orchestrator"]
     goal = " ".join((run.get("goal") or "").split())
+    goal = re.split(r"[,;(]|\.(?:\s|$)", goal)[0].strip() or goal
+    if len(goal) > GOAL_CHARS:
+        goal = (goal[:GOAL_CHARS].rpartition(" ")[0] or goal[:GOAL_CHARS - 1]) + "…"
     name = " / ".join([project, cfg["machine"]] + ([goal] if goal else []))
     return name if len(name) <= 100 else name[:99] + "…"
 
@@ -234,6 +241,60 @@ def forget(key, tid):
     update(change)
 
 
+# --- the look of a message --------------------------------------------------------------------
+
+def plain(text):
+    """Text that Discord shows as it is written, on one line."""
+    return re.sub(r"([\\*_~`|])", r"\\\1", " ".join(text.split()))
+
+
+def fit(text, size):
+    """Cut to size. A code block left open is closed, or it would swallow what follows."""
+    fence = "\n```"
+    if len(text) + (len(fence) if text.count("```") % 2 else 0) > size:
+        text = text[:size - len(fence) - 1].rstrip() + "…"
+    return text + (fence if text.count("```") % 2 else "")
+
+
+def cells(line):
+    return [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+
+
+def untabled(text):
+    """Markdown tables as lists: Discord shows a table as its raw lines."""
+    out, head, start, code, lines = [], None, 0, False, text.split("\n")
+    for n, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            code = not code
+        if code or "|" not in line:
+            head = None
+        elif head:
+            if n == start + 1:
+                continue  # the line of dashes
+            first, *rest = cells(line)
+            parts = [f"**{first.strip('*')}**"] if first.strip("*") else []
+            parts += [f"{h}: {c}" if h else c for h, c in zip_longest(head[1:], rest, fillvalue="")
+                      if c]
+            line = "- " + " · ".join(parts)
+        elif re.fullmatch(r"\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?)?\s*", "".join(lines[n + 1:n + 2])):
+            head, start = cells(line), n
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def laid_out(cfg, icon, title, parts, event, small=""):
+    """An alert: what it is in bold, its parts, and in small text at the end where it comes from
+    and the ping. The end is never cut."""
+    head = f"**{icon} {fit(plain(title), 200)}**\n\n"
+    where = " on ".join(filter(None, [event.get("pane"), cfg["machine"]]))
+    foot = f"\n\n{small or '-# '}{where} · " + (
+        f'`orch answer {event["id"]} "<answer>"` · ' if event["kind"] == "ask" else "")
+    foot += f"<@{cfg['user']}>"
+    body = "\n\n".join(p for p in parts if p)
+    return head + fit(body, LIMIT - len(head) - len(foot)) + foot
+
+
 # --- sending ----------------------------------------------------------------------------------
 
 def notify(event):
@@ -244,8 +305,8 @@ def notify(event):
     if not settings():
         return
     slim = {k: event.get(k) for k in EVENT_KEYS}
-    slim["body"] = (slim["body"] or "")[:1500]
-    slim["question"] = (slim["question"] or "")[:QUESTION_CHARS]
+    slim["body"] = (slim["body"] or "")[:LIMIT]  # more never fits
+    slim["question"] = (slim["question"] or "")[:LIMIT]
     run = orch.run_of(event["pane"])[0] if event.get("pane") else None
     slim["run"] = run_key(run) if run else None  # now: the send can come after the run's end
     command = [sys.executable, str(Path(__file__).resolve().parent / "orch.py"), "discord", "send",
@@ -257,23 +318,25 @@ def notify(event):
         pass
 
 
-def question_text(event):
-    lines = [event["title"], event.get("question") or event["body"]]
+def question_text(cfg, event):
+    options = []
     for number, option in enumerate(event.get("options") or [], 1):
         danger = option.get("danger") or "none"
-        lines.append(f"{number}. {option['label']}" + (f" [{danger}]" if danger != "none" else ""))
-    if event.get("default"):
-        lines.append(f"Goes to {event['default']} at {orch.clock(event['default_at'])} unless "
-                     "you answer.")
-    lines.append("Reply to this message to answer it. From a shell: "
-                 f'orch answer {event["id"]} "<answer>"')
-    return "\n".join(lines)
+        options.append(f"**{number}.** {plain(option['label'])}" + (
+            f" {WARNS} {danger}: type the full name" if danger != "none" else ""))
+    default = event.get("default") and (f"Goes to **{plain(event['default'])}** at "
+                                        f"{orch.clock(event['default_at'])} unless you answer.")
+    how = "with a number or in your own words" if options else "to answer"
+    return laid_out(cfg, ASKS, "Question", [
+        fit(untabled(event.get("question") or event["body"]), QUESTION_CHARS), "\n".join(options),
+        default], event, f"-# Reply to this message {how}.\n-# ")
 
 
 def alert_text(cfg, event):
-    where = cfg["machine"] + (f", {event['pane']}" if event.get("pane") else "")
-    head = f"{event['title']} ({where})\n"
-    return head + event["body"][:LIMIT - len(head) - 30]
+    body, pane = event["body"], f"{event.get('pane')}: "
+    body = body[len(pane):] if body.startswith(pane) else body  # the end says it
+    return laid_out(cfg, BELL if event["kind"] == "test" else WARNS, event["title"],
+                    [untabled(body)], event)
 
 
 def send(cfg, event):
@@ -295,8 +358,8 @@ def send_once(cfg, event):
     if event["kind"] == "ask" and event.get("run") and not run:
         return  # nobody is left to answer
     where = thread_of(cfg, run) if run else cfg["channel"]
-    text = question_text(event) if event["kind"] == "ask" else alert_text(cfg, event)
-    text, nonce = f"<@{cfg['user']}> " + text, event.get("id")  # nonce: a question comes once
+    text = (question_text if event["kind"] == "ask" else alert_text)(cfg, event)
+    nonce = event.get("id")  # a question comes once
     try:
         sent = post(cfg, where, text, ping=True, nonce=nonce)
     except DiscordError as e:
@@ -318,7 +381,7 @@ def resend(cfg, run):
                 and RESEND < orch.now() - q["time"] < RESEND_FOR):
             pane = q.get("pane") or run["orchestrator"]
             send_once(cfg, dict(q, kind="ask", pane=pane, run=run_key(run), body=q["text"],
-                                question=q["text"][:QUESTION_CHARS],
+                                question=q["text"],
                                 title=f"Question from {pane} on {cfg['machine']}"))
 
 
@@ -339,31 +402,55 @@ def reply_entry(base, text, **extra):
     return dict(base, kind="reply", text=text, **extra)
 
 
+def closed_text(q):
+    if not q:
+        return "That question no longer exists."
+    answer = plain(orch.first_line(q["answer"] or "", 200))
+    return f"This question is already closed. The answer was **{answer}**."
+
+
+def is_pick(q, text):
+    """A number or an option's name: it means nothing once the question is closed."""
+    return bool(re.fullmatch(r"\d+", text)) or any(
+        text.lower() == o["label"].strip().lower() for o in q.get("options") or [])
+
+
+def message_entry(base, text, closed=None):
+    """The owner's text for the run's orchestrator. closed: the answered question it replies to."""
+    if closed:
+        text += (f"\n(It replies to the question {orch.first_line(closed['text'], 200)!r}, which "
+                 f"was already answered: {closed['answer']!r}.)")
+    return dict(base, kind="message", pane=base["run"].rpartition("@")[0], state="waiting",
+                text=PROMPT.format(id=base["id"], text=text))
+
+
 def answer_entry(base, qid, text):
     """What becomes of the owner's text on question qid: a reply that refuses it, or the answer
     to deliver."""
     run, q = orch.find_question(qid)
+    if q and q.get("answered") and base["run"] and not is_pick(q, text):
+        return message_entry(base, text, q)
     if not q or q.get("answered"):
-        return reply_entry(base, f"{qid} is closed: " + (
-            f"it was answered {q['answer']!r}." if q else "there is no such question."))
-    options = q.get("options") or []
+        return reply_entry(base, closed_text(q))
+    options, said = q.get("options") or [], text
     labels = [o["label"] for o in options]
     if options and re.fullmatch(r"\d+", text):
         number = int(text)
         if not 1 <= number <= len(options):
-            return reply_entry(base, f"There is no option {number}: " + ", ".join(
-                f"{n}. {label}" for n, label in enumerate(labels, 1)))
+            return reply_entry(base, f"There is no option {number}.\n\n" + "\n".join(
+                f"**{n}.** {plain(label)}" for n, label in enumerate(labels, 1)))
         picked = options[number - 1]
         if picked["danger"] != "none":
-            return reply_entry(base, f"{picked['label']} is a {picked['danger']} option: type "
-                                     f"{picked['label']} in full to pick it.")
+            return reply_entry(base, f"{WARNS} A number isn't enough for this one "
+                                     f"({picked['danger']}).\n\nTo pick it, **type "
+                                     f"{plain(picked['label'])} in full**.")
         text = picked["label"]
     elif options and not any(text.lower() == label.strip().lower() for label in labels):
         risky = [o["label"] for o in options if o["danger"] != "none"]
         text += f" (no approval of {', '.join(risky)})" if risky else ""
     else:
         text = next((label for label in labels if text.lower() == label.strip().lower()), text)
-    return dict(base, kind="answer", qid=qid, text=text, state="waiting",
+    return dict(base, kind="answer", qid=qid, text=text, said=said, state="waiting",
                 pane=q.get("pane") or (run or {}).get("orchestrator"))
 
 
@@ -394,11 +481,10 @@ def entries_for(cfg, m, tid, key, channel, state):
         opened = open_questions(key)
         if len(opened) == 1:
             return [answer_entry(base, opened[0], text)]
-        return [reply_entry(base, "Open questions, reply to the one you mean:\n" + "\n".join(
+        return [reply_entry(base, "**Reply to the question you mean**\n\n" + "\n".join(
             f"- {orch.first_line(orch.find_question(q)[1]['text'], 100)}" for q in opened)
             if opened else "No question is open here.")]
-    return [dict(base, kind="message", pane=state["threads"][key]["pane"], state="waiting",
-                 text=PROMPT.format(id=m["id"], text=text))]
+    return [message_entry(base, text)]
 
 
 def read_source(cfg, tid, key, channel, ended=False):
@@ -452,19 +538,25 @@ def status_text(cfg, run, ags, detail):
     agent = ags.get(pane)
     views = [orch.view(p, ags.get(p), run, at) for p in run.get("workers") or {}]
     states = [orch.stopped_state(v) or v["state"] for v in views]
-    lines = [f"{cfg['machine']} / {orch.lead_name(pane, run, agent)}: "
-             f"{(agent or {}).get('agent_status', 'missing')}, {orch.ago(run['until'] - at)} left"]
+    state = (agent or {}).get("agent_status", "missing")
+    parts = [f"**{plain(orch.lead_name(pane, run, agent))}** on {cfg['machine']}: **{state}**, "
+             f"{orch.ago(run['until'] - at)} left"]
     if run.get("goal"):
-        lines.append("goal: " + orch.first_line(run["goal"], 100))
-    if detail:
-        lines += [f"  {v['pane']} {v['label']}: {state}" for v, state in zip(views, states)]
+        parts[0] += "\n> " + plain(orch.first_line(run["goal"], 100))
+    if detail and views:
+        parts.append("**Workers**\n" + "\n".join(
+            f"- `{v['pane']}` {plain(v['label'])}: {state}" for v, state in zip(views, states)))
     else:
         counts = {s: states.count(s) for s in sorted(set(states))}
-        lines.append("workers: " + (", ".join(f"{n} {s}" for s, n in counts.items()) or "none"))
-    lines += [f"open: {orch.first_line(q['text'], 100)} ({q['id']})"
+        parts.append("**Workers:** " + (", ".join(f"{n} {s}" for s, n in counts.items()) or "none"))
+    opened = [f"- {orch.first_line(q['text'], 100)} (`{q['id']}`)"
               for q in run.get("questions") or [] if not q.get("answered")]
+    if opened:
+        parts.append("\n".join(["**Open questions**"] + opened))
     summary = (orch.status_of(pane).get("report") or {}).get("summary")
-    return "\n".join(lines + ([f"last report: {orch.first_line(summary, 160)}"] if summary else []))
+    if summary:
+        parts.append("**Last report**\n" + orch.first_line(summary, 160))
+    return "\n\n".join(parts)
 
 
 def status_for(cfg, key):
@@ -499,6 +591,11 @@ def wait(cfg, entry, blocked):
 
 def deliver(cfg, entry, ags, blocked):
     """Prompt the agent. `delivering` is saved before, so a crash in between is never repeated."""
+    if entry["kind"] == "answer" and entry["run"] and answered(entry["qid"]):
+        _, q = orch.find_question(entry["qid"])  # it was still open when the owner's text was read
+        if q and not is_pick(q, entry["said"]):
+            entry = message_entry({k: entry[k] for k in ("id", "where", "run")}, entry["said"], q)
+            change_entry(entry["id"], **entry)
     uid, pane = entry["id"], entry["pane"]
     if pane in blocked:
         return
@@ -507,9 +604,7 @@ def deliver(cfg, entry, ags, blocked):
             reply(cfg, entry, OVER, "o")
             return drop_entry(uid)
     if entry["kind"] == "answer" and answered(entry["qid"]):
-        _, q = orch.find_question(entry["qid"])
-        reply(cfg, entry, f"{entry['qid']} is closed: it was answered "
-              f"{(q or {}).get('answer')!r}.", "c")
+        reply(cfg, entry, closed_text(orch.find_question(entry["qid"])[1]), "c")
         return drop_entry(uid)
     if (ags.get(pane) or {}).get("agent_status") not in PROMPTABLE or orch.at_dialog(pane):
         return wait(cfg, entry, blocked)
@@ -595,7 +690,7 @@ def track(cfg, entry, ags):
                                          and (status.get("time") or 0) > began)
         if ended:
             text = text or (status.get("last") if same and not followed else "") or "(no message)"
-            reply(cfg, entry, text[:REPLY_CHARS], "a")
+            reply(cfg, entry, fit(untabled(text), REPLY_CHARS), "a")
             return change_entry(entry["id"], state="done")
     if not entry.get("long") and orch.now() - entry["at"] >= STILL_WORKING:
         reply(cfg, entry, f"{entry['pane']} is still working on it.", "s")
