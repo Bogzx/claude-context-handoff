@@ -315,6 +315,8 @@ def test_one_line_may_hold_several_decisions(hook, run):
     ("nothing here replaces D1, and D2 would be overridden.", set()),
     ("kept the runner instead of D1's, which ended D2 for a day.", set()),
     ("replaces D1's limit only.", set()),
+    ("replaces **D1**'s limit only.", set()),
+    ("replaces **D1**.", {"D1"}),
     ('rejected proposal: "Replaces D1". D1 stays.', set()),
     ('user: "use the new one". Replaces D1.', {"D1"}),
     ("keeps to D1, D2 and D3.", set()),
@@ -1471,6 +1473,26 @@ def test_a_retry_prompts_nobody_who_came_after_its_launch(hook, takeover, herdr_
     assert hook.respawn(dict(takeover.job, retry=True, name="w1", tries=1)) is False
 
     assert prompts(calls) == [] and not [c for c in calls() if c[:2] == ["agent", "rename"]]
+
+
+@pytest.mark.parametrize("state", [{}, {"soft": 1.0, "respawned": 2.0}],
+                         ids=["a stranger", "an older session of the lineage"])
+def test_a_retry_of_the_whole_takeover_prompts_its_own_agent_only(
+        hook, takeover, herdr_stub, tmp_path, monkeypatch, state):
+    """The old agent exits this time, and by then someone else's session is in the pane."""
+    calls, configure = herdr_stub
+    configure(someone_else=True)
+    if state:
+        (takeover.state.parent / "s2.json").write_text(
+            json.dumps({"dir": takeover.job["dir"], **state}))
+    running = [True]
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude" if running else None)
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+    monkeypatch.setattr(hook.os, "kill", lambda *a: running.clear())
+
+    assert hook.respawn(dict(takeover.job, retry=True, name="w1", tries=1)) is False
+
+    assert ["agent", "prompt", PANE, "/exit"] in calls() and prompts(calls) == []
 
 
 def test_a_takeover_never_answers_a_dialog_of_the_old_agent(hook, takeover, herdr_stub, tmp_path):

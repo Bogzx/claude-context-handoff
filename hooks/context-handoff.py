@@ -82,7 +82,7 @@ IDS = (r"(?:\*\*)?D\d+[a-z]?\b(?:\*\*)?"
 QUOTED = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d")
 ENDS = re.compile(r"(?:^|[.,:;(\u2013\u2014-])[\s*]*(?:this )?"
                   r"(?:no longer in force|replaces|supersedes)\b"
-                  rf"[\s:]*({IDS})(?!['\u2019]s)", re.I)
+                  rf"[\s:]*({IDS})(?!\**['\u2019]s)", re.I)
 LISTED = re.compile(rf"^\s{{0,3}}(?:[-*+]\s+)?{IDS}", re.M)
 ROOT = Path.home() / ".claude" / "handoffs"
 SEALED = ".decisions.sealed"  # the log as of the last handoff, for the append-only check
@@ -813,13 +813,14 @@ def respawn(job):
             return False
 
     def ours(agent):
-        """Whether the agent in the pane is the one a failed attempt started, not prompted yet. The
-        old session, opened again, has the same lineage."""
+        """Whether the agent in the pane is the one a failed attempt started, not prompted yet. An
+        older session of the lineage, opened again, has "respawned" in its state."""
         session = (agent.get("agent_session") or {}).get("value")
         turn = load(status_path(pane))
         worked = turn.get("session") == session and turn.get("event") == "Stop"
+        state = load(ROOT / "state" / f"{session}.json")
         return (session != job.get("session") and not worked
-                and load(ROOT / "state" / f"{session}.json").get("dir") == job["dir"])
+                and state.get("dir") == job["dir"] and "respawned" not in state)
 
     def leave_alone(agent):
         """A retry that finds another agent in the pane: nothing is left to do there."""
@@ -963,7 +964,7 @@ def respawn(job):
             time.sleep(2)  # let the input box settle, or a late dialog show, before prompting
             if ready():
                 break
-        if resumed:  # asked now: at a dialog its hook hasn't run
+        if job.get("retry"):  # asked now: at a dialog its hook hasn't run
             for _ in range(10):  # someone can have started another one meanwhile
                 if ours(pane_agent() or {}):
                     break

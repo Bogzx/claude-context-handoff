@@ -960,8 +960,9 @@ def retry_step(rec, agent, at):
                     env["CLAUDE_CONFIG_DIR"] = str(account_dir(turn["account"]))
                 rec["env"] = env
         return "go"
-    ours = (session != rec.get("session")  # that one has the same lineage
-            and load(ROOT / "state" / f"{session}.json").get("dir") == rec["dir"])
+    state = load(ROOT / "state" / f"{session}.json")
+    ours = (session != rec.get("session") and state.get("dir") == rec["dir"]
+            and "respawned" not in state)  # as in an older session of the lineage, opened again
     return "go" if ours and idle and turn.get("event") != "Stop" else "drop"
 
 
