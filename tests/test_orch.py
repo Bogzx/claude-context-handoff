@@ -865,6 +865,17 @@ def test_a_first_attempt_that_died_is_retried(world, failed):
     assert len(failed.spawned) == 1
 
 
+def test_attempts_that_die_without_a_word_count_and_end_in_an_alert(world, failed):
+    failed.write(tries=0, failed=None, created=T0, trying=T0)
+    for _ in range(6):
+        world.t += world.orch.RETRY_BUSY + 60
+        world.run("watchdog")
+
+    assert [json.loads(c[-1])["tries"] for c in failed.spawned] == [1, 2]  # the third try is the last
+    [event] = [e for e in world.events() if e["kind"] == "respawn-failed"]
+    assert "needs you" in event["body"] and json.loads(failed.path.read_text())["tries"] == 3
+
+
 def test_the_watchdog_leaves_a_takeover_that_began_while_it_looked(world, failed, monkeypatch):
     failed.write()
 
@@ -949,6 +960,14 @@ def drop_reopened(world, f):  # the old session: it has the new agent's lineage 
     world.agent(W1, "idle", session="old")
 
 
+def drop_older(world, f):  # a generation before that
+    f.consumed()
+    (world.root / "state").mkdir(parents=True, exist_ok=True)
+    (world.root / "state" / "older.json").write_text(json.dumps(
+        {"dir": str(f.lineage), "soft": 1.0, "respawned": 2.0}))
+    world.agent(W1, "idle", session="older")
+
+
 def drop_stranger(world, f):
     f.consumed()
     world.agent(W1, "idle", session="other")
@@ -967,7 +986,7 @@ def drop_worked(world, f):
     world.turn_end(W1, session="new")
 
 
-@pytest.mark.parametrize("setup", [drop_old, drop_failing_for_a_day, drop_read, drop_gone, drop_other, drop_reopened,
+@pytest.mark.parametrize("setup", [drop_old, drop_failing_for_a_day, drop_read, drop_gone, drop_other, drop_reopened, drop_older,
                                    drop_stranger, drop_at_work, drop_worked])
 def test_a_takeover_that_needs_no_retry_is_dropped(world, failed, setup):
     setup(world, failed)
