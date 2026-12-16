@@ -11,6 +11,12 @@ $hooks = Join-Path $HOME '.claude\hooks'
 $bin = Join-Path $HOME '.local\bin'
 New-Item -ItemType Directory -Force $hooks, $bin | Out-Null
 Copy-Item hooks\*.py $hooks -Force
+$skills = Join-Path $HOME '.claude\skills'
+New-Item -ItemType Directory -Force $skills | Out-Null
+foreach ($skill in 'orchestrate', 'worker') {  # replaced whole, so a file dropped here doesn't stay there
+    Remove-Item (Join-Path $skills $skill) -Recurse -Force -ErrorAction SilentlyContinue
+    Copy-Item "skills\$skill" $skills -Recurse
+}
 
 # orch for PowerShell and cmd (orch.cmd) and for Git Bash, the shell of Claude's Bash tool (orch).
 # WriteAllText: no BOM, and sh needs its LF. The exports stop Git Bash rewriting an argument that

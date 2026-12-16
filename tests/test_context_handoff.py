@@ -275,11 +275,19 @@ def test_stop_blocks_when_the_list_was_never_filled(hook, run):
     assert "in-force.md is empty" in run("Stop", tokens=450_000)["reason"]
 
 
-def test_the_list_may_empty_out_but_not_grow_past_its_limit(hook, run):
-    lineage = listed(hook, run, "- D4 agent: ends D1, D2, D3.\n", "# Decisions in force\n")
+def test_a_list_emptied_on_purpose_says_so_and_is_not_asked_about_again(hook, run):
+    lineage = listed(hook, run, "- D4 agent: ends D1, D2, D3.\n", hook.IN_FORCE_HEADER)
+    assert "one line says that none does" in hook.log_problem(lineage)
+
+    append(lineage / hook.IN_FORCE, "None: the work is done.\n")
+    assert hook.log_problem(lineage) is None
+    hook.seal(lineage)  # the next generation, with nothing new to list
+    append(lineage / "decisions.md", "No decisions this session.\n")
     assert hook.log_problem(lineage) is None
 
-    (lineage / hook.IN_FORCE).write_text("- D4 " + "x" * hook.IN_FORCE_LIMIT)
+
+def test_the_list_may_not_grow_past_its_limit(hook, run):
+    listed(hook, run, "- D4 agent: ends D1, D2, D3.\n", "- D4 " + "x" * hook.IN_FORCE_LIMIT)
 
     assert "over its 10,000" in run("Stop", tokens=450_000)["reason"]
 
@@ -563,14 +571,23 @@ def test_takeover_of_a_large_log_reads_the_list_in_force_and_the_last_generation
     assert (lineage / hook.IN_FORCE_SEALED).read_text().endswith("- D5 (user): never deploy\n")
 
 
-def test_a_large_log_from_before_the_list_is_read_from_its_last_generation(hook, tmp_path):
-    (tmp_path / "decisions.md").write_text("# Log\n## Generation 1\n- D1 " + "x" * 40_000
+def test_the_takeover_of_a_large_log_from_before_the_list_builds_the_list(hook, tmp_path):
+    tmp_path = tmp_path / "My Project"  # the command has to survive a space in the path
+    tmp_path.mkdir()
+    (tmp_path / "decisions.md").write_text("# Log\n## Generation 1\n-\tD1 " + "x" * 40_000
                                            + "\n## Generation 2: t\n- D2 b\n## Generation 3: t\n")
+
+    (tmp_path / hook.IN_FORCE).write_text("# Decisions in force\n")  # a title is no list
 
     reading = hook.log_reading(tmp_path)
 
-    assert "from line 4 to the end" in reading
-    assert "no list of decisions in force yet" in reading
+    assert "from line 4 to the end" in reading and "don't read it through" not in reading
+    # D1 binds, and only the old part has it: the new agent sees every entry's first line once
+    command = reading.split("`")[1]
+    out = subprocess.run(command, shell=True, capture_output=True, text=True, check=True).stdout
+    assert [x[:6] for x in out.splitlines()] == ["-\tD1 x", "- D2 b"]
+    assert max(len(x) for x in out.splitlines()) <= 200
+    assert f"fill {tmp_path / hook.IN_FORCE}" in reading
 
 
 def test_takeover_prompt_carries_the_panes_orch_run(hook, takeover, herdr_stub):

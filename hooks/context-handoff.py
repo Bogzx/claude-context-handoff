@@ -36,6 +36,7 @@ Thresholds can be overridden per project in that project's .claude/settings.loca
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -284,6 +285,13 @@ def read(path):
         return ""
 
 
+def filled(in_force):
+    """Whether the list of decisions in force says anything below its heading."""
+    header = IN_FORCE_HEADER.splitlines()
+    return any(line.strip() and not line.startswith("#") and line not in header
+               for line in in_force.splitlines())
+
+
 def log_problem(lineage):
     """What keeps the decision log and the list of decisions in force from being ready for the
     next agent, if anything."""
@@ -307,11 +315,11 @@ def log_problem(lineage):
     listed = read(path)
     ids = set(ENTRY.findall(listed))
     ids_before = set(ENTRY.findall(read(lineage / IN_FORCE_SEALED)))
-    if not ids and not ids_before and ENTRY.search(text):
+    if not filled(listed) and ENTRY.search(text):
         problems.append(
             f"The list of decisions in force {path} is empty. The next agent reads it instead "
             "of the older log, so every decision that still binds gets a line there, with its "
-            "D-number.")
+            "D-number, or one line says that none does.")
     named = set(re.findall(r"\bD\d+[a-z]?\b", text[len(before):]))
     gone = ids_before - ids - named
     if gone:
@@ -358,12 +366,15 @@ def log_reading(lineage):
               if line.startswith("## Generation")]
     # The last header is the generation starting now; the one before it just finished.
     start = starts[-2] if len(starts) >= 2 else 1
-    recent = (f"the decision log {log} from line {start} to the end (the generation that just "
-              "finished); search the older part by D-number or keyword when it bears on the work, "
-              "and don't read it through")
-    if ENTRY.search(read(lineage / IN_FORCE)):
-        return f"the decisions in force {lineage / IN_FORCE}, then {recent}"
-    return f"{recent} (it has no list of decisions in force yet: {lineage / IN_FORCE})"
+    recent = f"the decision log {log} from line {start} to the end (the generation that just finished)"
+    if filled(read(lineage / IN_FORCE)):
+        return (f"the decisions in force {lineage / IN_FORCE}, then {recent}; search the older "
+                "part by D-number or keyword when it bears on the work, and don't read it through")
+    # A log from before the list: its first reader makes the list, from every entry's first line.
+    entries = r"grep -E '^[[:space:]]{0,3}([-*][[:space:]]+)?(\*\*)?D[0-9]+[a-z]?\b'"
+    return (f"the first line of every decision with `{entries} {shlex.quote(str(log))} | cut -c1-200`, then {recent}, "
+            f"and fill {lineage / IN_FORCE} before anything else: one line per decision that still "
+            "binds, looking entries up in the log where their first line isn't enough")
 
 
 def status_path(pane):
