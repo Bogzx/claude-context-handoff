@@ -9,7 +9,7 @@ which orchestrator the command will go when I have multiple going at the same ti
 ## Behaviour
 
 Every orchestrator run has its own thread in one channel of the owner's private server, named after the project, the machine
-and the goal: "AlphaProve / dev1 / release 6". Its questions and problems appear there, and what the owner writes there
+and the goal: "webshop / desktop / release 6". Its questions and problems appear there, and what the owner writes there
 goes to that orchestrator and no other. In the channel itself, `status` shows every run. It is on when
 `ORCH_DISCORD_TOKEN`, `ORCH_DISCORD_USER` and `ORCH_DISCORD_CHANNEL` are in `~/.config/orch/.env`, and does nothing without
 them (`ORCH_DISCORD_API` there points the tests to their fake). A notify command that is set (`$ORCH_NOTIFY_CMD` or `~/.claude/handoffs/notify`) still runs too.
@@ -86,7 +86,7 @@ Buttons, slash commands, starting or stopping runs, writing to a worker directly
 - `orch-discord.timer` and its service, installed by `install.sh` next to the watchdog's; a scheduled task each minute on
   Windows.
 - Rejected: polling from the watchdog, which runs every 5 minutes, too slow for "quickly"; a webhook, which can't read;
-  direct messages with a name in front ("alphaprove: ..."), where a forgotten name reaches the wrong orchestrator or none.
+  direct messages with a name in front ("webshop: ..."), where a forgotten name reaches the wrong orchestrator or none.
 
 ## Security
 

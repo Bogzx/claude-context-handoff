@@ -42,18 +42,26 @@ elif args[:2] == ["agent", "prompt"]:
 """
 
 
+# By the names Discord shows them under.
+PERMISSIONS = {"View Channels": 1 << 10, "Send Messages": 1 << 11, "Add Reactions": 1 << 6,
+               "Read Message History": 1 << 16, "Create Public Threads": 1 << 35,
+               "Send Messages in Threads": 1 << 38}
+
+
 class Discord:
     """The part of Discord's REST API the bot may use, with its limits."""
 
     def __init__(self):
         self.now = time.time
         self.count = 0
-        self.channels = {CHANNEL: {"id": CHANNEL, "type": 0, "name": "general"}}
+        self.channels = {CHANNEL: {"id": CHANNEL, "type": 0, "name": "general",
+                                   "guild_id": "7007"}}
         self.messages = {CHANNEL: []}
         self.reactions = set()  # (message id, emoji)
         self.requests = []  # (method, path, body)
         self.status_for = lambda method, path: None  # a failure to answer with
         self.hang = None  # an Event: requests wait for it
+        self.intent, self.permissions = 1 << 19, sum(PERMISSIONS.values())
         self.lock = threading.RLock()
         fake = self
 
@@ -114,6 +122,10 @@ class Discord:
 
     def answer(self, method, path, query, body):
         parts = [unquote(p) for p in path.strip("/").split("/")]
+        if (method, path) == ("GET", "/applications/@me"):
+            return 200, {"id": BOT, "flags": self.intent}
+        if (method, path) == ("GET", "/users/@me/guilds"):
+            return 200, [{"id": "7007", "name": "Home", "permissions": str(self.permissions)}]
         if parts[0] != "channels" or parts[1] not in self.channels:
             return 404, {"message": "Unknown Channel", "code": 10003}
         channel, rest = parts[1], parts[2:]
@@ -261,7 +273,7 @@ class Machine:
         path = self.bin / "prompts.jsonl"
         return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
-    def start_run(self, goal="release 6", pane=BOSS, project="AlphaProve", workers=f"{W1}=builder"):
+    def start_run(self, goal="release 6", pane=BOSS, project="webshop", workers=f"{W1}=builder"):
         folder = self.home / project
         folder.mkdir(exist_ok=True)
         self.patch.chdir(folder)
@@ -426,7 +438,7 @@ def test_a_run_gets_one_thread_at_the_first_look(box, discord):  # AC5
     box.poll()
     box.poll()
     [thread] = discord.threads()
-    assert thread["name"] == "AlphaProve / box1 / release 6" and thread["parent_id"] == CHANNEL
+    assert thread["name"] == "webshop / box1 / release 6" and thread["parent_id"] == CHANNEL
     box.run("ask", "OK?")
     assert len(discord.threads()) == 1 and "OK?" in discord.sent(thread["id"])[-1]["content"]
 
@@ -443,7 +455,7 @@ def test_a_long_goal_fits_the_threads_name(box, discord):  # AC5
     box.start_run(goal="z" * 300)
     box.poll()
     [thread] = discord.threads()
-    assert thread["name"].startswith("AlphaProve / box1 / zzz") and len(thread["name"]) <= 100
+    assert thread["name"].startswith("webshop / box1 / zzz") and len(thread["name"]) <= 100
 
 
 def test_a_takeover_keeps_the_thread_and_a_new_run_gets_its_own(box, discord, thread):  # AC5
@@ -733,8 +745,8 @@ def busy_run(box):
 @pytest.mark.parametrize("said", ["status", " Status "])
 def test_status_in_the_channel_shows_every_run(box, discord, thread, said):  # AC13
     busy_run(box)
-    box.agent(BOSS2, "working", name="gosha-lead")
-    box.start_run(goal="scrapers", pane=BOSS2, project="gosha", workers="w2:p1=dm")
+    box.agent(BOSS2, "working", name="crawler-lead")
+    box.start_run(goal="scrapers", pane=BOSS2, project="crawler", workers="w2:p1=dm")
     box.poll()
     before, prompts = len(discord.sent(CHANNEL)), len(box.prompts())
     discord.say(CHANNEL, said)
@@ -742,7 +754,7 @@ def test_status_in_the_channel_shows_every_run(box, discord, thread, said):  # A
     box.poll()
 
     text = "\n".join(m["content"] for m in discord.sent(CHANNEL)[before:])
-    assert "box1" in text and "AlphaProve" in text and "gosha-lead" in text
+    assert "box1" in text and "webshop" in text and "crawler-lead" in text
     assert "3 of 5 fixes are in" in text and "Merge PR #4?" in text
     assert "working" in text and re.search(r"\b(8h00|7h59)\b", text)  # the time left
     assert len(box.prompts()) == prompts  # nobody was interrupted
@@ -750,12 +762,12 @@ def test_status_in_the_channel_shows_every_run(box, discord, thread, said):  # A
 
 def test_status_in_a_thread_shows_that_run_with_its_workers(box, discord, thread):  # AC13
     busy_run(box)
-    box.start_run(goal="scrapers", pane=BOSS2, project="gosha", workers="w2:p1=dm")
+    box.start_run(goal="scrapers", pane=BOSS2, project="crawler", workers="w2:p1=dm")
     discord.say(thread, "status")
     box.poll()
     text = discord.sent(thread)[-1]["content"]
     assert re.search(rf"^.*{W1}.*$", text, re.M) and "builder" in text and "working" in text
-    assert "3 of 5 fixes are in" in text and "gosha" not in text and box.prompts() == []
+    assert "3 of 5 fixes are in" in text and "crawler" not in text and box.prompts() == []
 
 
 def test_a_status_of_many_workers_fits(box, discord):  # AC13
@@ -779,7 +791,7 @@ def test_an_old_status_is_not_answered(box, discord):  # AC13
 
 def test_a_message_goes_to_that_threads_orchestrator_only(box, discord, thread):  # AC14
     box.agent(BOSS2, "idle")
-    box.start_run(goal="scrapers", pane=BOSS2, project="gosha", workers="w2:p1=dm")
+    box.start_run(goal="scrapers", pane=BOSS2, project="crawler", workers="w2:p1=dm")
     box.poll()
     other = next(t["id"] for t in discord.threads() if t["id"] != thread)
     said = discord.say(other, "which sites are left?")
@@ -951,6 +963,46 @@ def test_the_timer_looks_every_30_seconds():  # AC19
     assert "discord poll" in (REPO / "install.ps1").read_text()
 
 
+# --- setting it up ----------------------------------------------------------------------------
+
+def test_the_check_says_that_all_is_well(box, discord, capsys):  # AC20
+    assert box.run("discord", "check") == 0
+    assert "general" in capsys.readouterr().out and discord.sent() == []
+
+
+def wrong_token(box, discord):
+    box.env.write_text(box.env.read_text().replace(TOKEN, "wrong"))
+    return "ORCH_DISCORD_TOKEN"
+
+
+def wrong_channel(box, discord):
+    box.env.write_text(box.env.read_text().replace(CHANNEL, "5"))
+    return "ORCH_DISCORD_CHANNEL"
+
+
+def no_user(box, discord):
+    box.env.write_text(box.env.read_text().replace(f"ORCH_DISCORD_USER={OWNER}\n", ""))
+    return "ORCH_DISCORD_USER"
+
+
+def no_intent(box, discord):
+    discord.intent = 0
+    return "Message Content"
+
+
+def no_threads(box, discord):
+    discord.permissions -= PERMISSIONS["Create Public Threads"]
+    return "Create Public Threads"
+
+
+@pytest.mark.parametrize("broken", [wrong_token, wrong_channel, no_user, no_intent, no_threads])
+def test_the_check_names_what_is_missing(box, discord, capsys, broken):  # AC20
+    name = broken(box, discord)
+    assert box.run("discord", "check") == 1
+    out = capsys.readouterr()
+    assert name in out.out + out.err and TOKEN not in out.out + out.err
+
+
 # --- end to end: real processes ---------------------------------------------------------------
 
 def wait_until(true, seconds=30):
@@ -1001,9 +1053,9 @@ def test_two_alerts_at_once_open_one_thread(box, discord):  # AC5
 def test_a_run_is_asked_and_answers_in_its_thread(box, discord):  # AC13, AC14, AC15
     box.agent(BOSS2, "idle")
     box.start_run()
-    box.start_run(goal="scrapers", pane=BOSS2, project="gosha", workers="w2:p1=dm")
+    box.start_run(goal="scrapers", pane=BOSS2, project="crawler", workers="w2:p1=dm")
     orch(box, "discord", "poll")
-    thread = next(t["id"] for t in discord.threads() if t["name"].startswith("gosha"))
+    thread = next(t["id"] for t in discord.threads() if t["name"].startswith("crawler"))
     discord.say(thread, "status")
     discord.say(thread, "which sites are left?")
 
@@ -1015,8 +1067,8 @@ def test_a_run_is_asked_and_answers_in_its_thread(box, discord):  # AC13, AC14, 
     box.t = time.time()
     box.transcript(BOSS2, {"type": "user", "message": {"content": text}})
     box.t = time.time() + 1
-    box.turn_end(BOSS2, "Two: ejobs and hipo.")
+    box.turn_end(BOSS2, "Two: books and music.")
     orch(box, "discord", "poll")
-    assert "Two: ejobs and hipo." in discord.sent(thread)[-1]["content"]
+    assert "Two: books and music." in discord.sent(thread)[-1]["content"]
     assert not [m for t in discord.threads() if t["id"] != thread for m in discord.sent(t["id"])
-                if "ejobs" in m["content"]]
+                if "books" in m["content"]]
