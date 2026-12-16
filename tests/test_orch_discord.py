@@ -501,6 +501,17 @@ def test_a_question_that_could_not_be_sent_is_sent_later_once(box, discord, thre
     assert box.questions()[0]["answer"] == "Yes"
 
 
+def test_an_old_question_is_not_sent_again(box, discord, thread):  # AC3
+    """2026-12-16: the first look after the install sent seven that were a month old."""
+    discord.status_for = lambda method, path: 500 if method == "POST" else None
+    box.run("run", "set", "--until", "+72h")
+    box.run("ask", "OK?")
+    discord.status_for = lambda method, path: None
+    box.t += 25 * 3600
+    box.poll()
+    assert not [m for m in discord.sent(thread) if "OK?" in m["content"]]
+
+
 @pytest.mark.parametrize("seen_by", ["an alert", "a poll"])
 def test_a_thread_the_owner_deleted_is_opened_again(box, discord, thread, seen_by):  # AC5
     discord.answer("DELETE", f"/channels/{thread}", {}, None)

@@ -43,6 +43,7 @@ STATE = ROOT / "discord.json"
 API = "https://discord.com/api/v10"
 TIMEOUT = 10  # seconds for one request
 RATE_TRIES = 5  # for one request that Discord's rate limit holds back
+RESEND_FOR = 24 * 3600  # an older one has been seen elsewhere, or no longer matters
 SEND_PATIENCE = 30 * 60  # seconds an alert waits for it, in its own process
 RESEND = 60  # seconds after which a question that isn't in Discord is sent again
 LIMIT = 2000  # characters in a message
@@ -314,7 +315,7 @@ def resend(cfg, run):
     known = read()["questions"]
     for q in run.get("questions") or []:
         if (q.get("id") and q["id"] not in known and not q.get("answered")
-                and orch.now() - q["time"] > RESEND):
+                and RESEND < orch.now() - q["time"] < RESEND_FOR):
             pane = q.get("pane") or run["orchestrator"]
             send_once(cfg, dict(q, kind="ask", pane=pane, run=run_key(run), body=q["text"],
                                 question=q["text"][:QUESTION_CHARS],
