@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Merge the context-handoff hooks and env into ~/.claude/settings.json (idempotent).
+"""Merge the context-handoff hooks and env into ~/.claude/settings.json (idempotent). With --remove,
+take them out again. An env value that is already there is the user's, and stays.
 
 Deploy or update another machine from this one:
   scp ~/.claude/hooks/context-handoff*.py HOST:.claude/hooks/ &&
@@ -23,13 +24,26 @@ PROFILES = [Path.home() / ".claude"] + (
 ENV = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "633000", "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "400000"}
 GROUPS = {"SessionStart": "^(startup|clear|compact)$", "PostToolUse": None, "Stop": None}
 
+REMOVE = "--remove" in sys.argv[1:]
+
 for profile in PROFILES:
     SETTINGS = profile / "settings.json"
     before = SETTINGS.read_text() if SETTINGS.exists() else "{}"
     settings = json.loads(before)
-    settings.setdefault("env", {}).update(ENV)
-    hooks = settings.setdefault("hooks", {})
-    for event, matcher in GROUPS.items():
+    env, hooks = settings.setdefault("env", {}), settings.setdefault("hooks", {})
+    if REMOVE:
+        for name, value in ENV.items():
+            if env.get(name) == value:
+                del env[name]
+        for event in GROUPS:
+            for group in hooks.get(event, []):
+                group["hooks"] = [h for h in group.get("hooks", []) if h.get("command") != COMMAND]
+            hooks[event] = [g for g in hooks.get(event, []) if g["hooks"]]
+            if not hooks[event]:
+                del hooks[event]
+    for name, value in {} if REMOVE else ENV.items():
+        env.setdefault(name, value)
+    for event, matcher in () if REMOVE else GROUPS.items():
         groups = hooks.setdefault(event, [])
         if any(h.get("command") == COMMAND for g in groups for h in g.get("hooks", [])):
             continue

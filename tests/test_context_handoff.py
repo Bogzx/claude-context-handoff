@@ -1360,6 +1360,8 @@ def test_the_third_failure_is_the_last(hook, takeover, herdr_stub, turn_end):
     assert turn_end() == [] and turn_end() == []
     assert record_of(hook)["tries"] == hook.TAKEOVER_TRIES
     assert "needs you" in (hook.ROOT / "respawn.log").read_text().splitlines()[-1]
+    events = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
+    assert [e["final"] for e in events] == [False, False, True]  # orch_discord sends the last
 
 
 def test_a_turn_end_starts_no_second_takeover_while_one_is_retried(hook, takeover, herdr_stub,
@@ -1421,6 +1423,7 @@ def test_a_retry_notices_a_clear_while_it_waits(hook, takeover, herdr_stub, monk
     calls, _ = herdr_stub
     monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
     monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+    monkeypatch.setattr(hook.os, "kill", lambda *a: None)  # its pid is this process
     stub = Path(hook.shutil.which("herdr"))
 
     def sleep(seconds):  # the user runs /clear in leave()'s first pause
@@ -1659,6 +1662,7 @@ def test_a_background_session_starts_no_takeover_and_says_so(hook, monkeypatch, 
 
     [event] = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
     assert event["kind"] == "respawn-failed" and event["pane"] == PANE
+    assert event["final"] is True  # nothing retries it
     assert "background" in event["body"] and str(lineage) in event["body"]
 
 

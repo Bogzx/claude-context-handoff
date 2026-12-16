@@ -1,23 +1,77 @@
 # claude-context-handoff
 
-Claude Code hooks that hand a long session over to a fresh agent before its context fills up.
+Claude Code hooks that hand a long session over to a fresh agent before its context fills up, instead of letting
+auto-compaction replace the conversation with a summary.
 
-At 400K tokens the agent is asked to write a handoff document at its next logical stopping point. Inside
-herdr, the agent is then replaced in the same pane by a new one with the same name, launch
-flags, model, effort and account, and the new agent continues from the handoff. Auto-compaction at about 600K stays
-as the backstop.
+At 400K tokens the agent is asked to write down where the work stands, at its next stopping point. Inside
+[herdr](https://herdr.dev), a terminal workspace manager for agents, it is then replaced in the same pane by a new agent
+with the same name, flags, model, effort and account, which reads the handoff and goes on. You do nothing. Without herdr,
+you type `/clear` and the fresh context starts from the handoff.
 
-Decisions don't go in the handoff. They go in an append-only decision log that every agent taking over the same work
-reads and adds to (see [Decision log](#decision-log)).
+Decisions go in a separate log that all the agents on the same work read and add to: what you decided, and what was ruled
+out and why. If an agent drops a rule of yours from the list of those in force, a hook makes it say why or put it back.
 
-Runs on Linux and Windows; the OS is detected (see [Windows](#windows)).
+Three optional parts build on that:
 
-`orch` (in `hooks/orch.py`) keeps a herdr orchestration moving across those takeovers: a run registered per
-orchestrator pane, one shared wait, parked workers and a watchdog timer (see [Orchestration runs](#orchestration-runs-orch)).
+- `orch` keeps an orchestrator and its worker agents moving, and wakes or reports the ones that stall.
+- Two skills, `/orchestrate` and `worker`, hold a workflow from spec to merge, with a review by another provider's model.
+- A Discord bot sends the agents' questions and problems to your phone, and you answer there.
 
-Two skills hold the workflow on top of them: `/orchestrate` and `worker` (see [The workflow](#the-workflow-skills)).
+It is plain Python with no dependencies, for Linux and Windows. Apart from Discord and the outside review, nothing leaves
+your machine that Claude Code doesn't send already.
 
-In daily use on three machines since 2026-10-24.
+## What it changed, in numbers
+
+These come from the author's own use since 2026-10-24, on up to three machines, mostly with Opus and Sonnet on large repos.
+Yours will differ.
+
+| | Result | Where it comes from |
+| --- | --- | --- |
+| Cost | 18.8% less: $3,269 instead of $4,024 over 161 takeovers | API list prices, the main conversations only. The $4,024 is a model: the same agents going on and compacting at 566K. Other assumptions give 18 to 21%. Writing and reading the handoffs is counted |
+| Time to hand over | 1.7 min to write the handoff (median), then 15 s until the new agent works | the same 161 takeovers |
+| Reliability | 7 of about 1,200 takeovers failed | one machine's log. Until 2026-12-16 a failed one stayed failed, once for 3.5 hours. Now it is retried |
+| Compaction | 2 of 440 sessions still compacted | takeover transcripts since 2026-11-15 |
+| Lost context | no significant loss in 26 takeovers reviewed in depth, a few small slips | four chains of agents. Messages that look like the user correcting the agent were 10.9% in first agents and 9.9% in their successors |
+| Reading a long decision log | 23 KB instead of 51 KB (median), 77 KB instead of 298 KB at worst | calculated for 377 past takeovers, for the list of decisions in force that replaced an index |
+
+Whether the workflow gives better code than a single agent hasn't been measured. One example of what the outside review
+finds: three rounds on a pull request of this repo whose own tests all passed returned 38 findings, some of them twice, and
+all were confirmed.
+
+## Quick start
+
+You need Claude Code, Python 3.8 or newer and git. herdr is needed for automatic takeovers and for `orch`.
+
+```bash
+git clone https://github.com/Bogzx/claude-context-handoff.git
+cd claude-context-handoff
+./install.sh        # Linux, or Windows from Git Bash
+```
+
+Sessions you start from now on have it. To see it work without filling a context, start one in a herdr pane with a tiny
+threshold and give it a small task:
+
+```bash
+HANDOFF_SOFT_TOKENS=1000 claude
+```
+
+The agent writes its handoff and ends its turn, and a few seconds later a new agent reads it and goes on. The files are in
+`~/.claude/handoffs/`. The variable isn't passed on, so the new agent has the normal threshold.
+
+If your model's window is 200K, the defaults never fire. Set lower ones under `env` in `~/.claude/settings.json`, for
+example `HANDOFF_SOFT_TOKENS` `110k` and `HANDOFF_URGENT_TOKENS` `140k`. The installer keeps values that are already there.
+
+What to read next:
+
+| You want | Read |
+| --- | --- |
+| the handoffs, nothing else | [Stages](#stages), [Takeover](#takeover-inside-herdr), [Decision log](#decision-log) |
+| several agents on one goal | [The workflow](#the-workflow-skills), [Orchestration runs](#orchestration-runs-orch) |
+| alerts and answers on your phone | [Discord](#discord) |
+| other thresholds | [Configuration](#configuration) |
+| to remove it | [Uninstall](#uninstall) |
+
+"The owner" below is the person the agents work for: you.
 
 ## Stages
 
@@ -261,6 +315,47 @@ The alerts for the owner also raise a herdr notification and run the notify comm
 `ORCH_EVENT_KIND` set and the whole event as JSON in `ORCH_EVENT`.
 `orch notify <title> <body>` sends a test.
 
+### Discord
+
+Each orchestrator run gets a thread in one channel of your Discord server, named after the project, the machine and the
+goal. Its questions and problems appear there, and what you write there goes to that orchestrator and no other.
+
+| You write | What happens |
+| --- | --- |
+| a reply to a question: `2`, or your own words | it is the answer, and the agent that asked is told |
+| the full name of an option that deploys, touches production or deletes | it is picked. Its number is refused |
+| anything else in a thread | that orchestrator gets it as a message, and its answer comes back in the thread. It approves no deploy, production write or deletion |
+| `status` in a thread, or in the channel | that run with its workers, or every run. No agent is interrupted |
+
+A question asked outside a run goes to the channel, where you reply to it. While nothing runs and nothing is open, Discord
+isn't contacted at all.
+
+To set it up, about five minutes:
+
+1. Make a server for this (in Discord: "+", "Create My Own"). Keep it private.
+2. In the [developer portal](https://discord.com/developers/applications), create an application. Under "Bot", turn on
+   "Message Content Intent", then "Reset Token" and copy the token.
+3. Under "OAuth2", "URL Generator", tick `bot`, then View Channels, Send Messages, Create Public Threads, Send Messages in
+   Threads, Read Message History and Add Reactions. Open the URL it makes and add the bot to your server.
+4. In Discord's settings, under "Advanced", turn on "Developer Mode". Now a right click on your name and on the channel
+   offers "Copy User ID" and "Copy Channel ID".
+5. Put the three values in `~/.config/orch/.env` on every machine that runs agents, then `chmod 600` the file:
+
+   ```
+   ORCH_DISCORD_TOKEN=...
+   ORCH_DISCORD_USER=...
+   ORCH_DISCORD_CHANNEL=...
+   ```
+
+6. `orch discord check` says what is missing, if anything. `orch notify "Hello" "from my machine"` sends a test.
+
+To turn it off, remove those lines.
+
+The bot listens to your user ID only. Still, whoever gets into your Discord account can write to agents that may run without
+permission prompts, so turn on two-factor login there. Several machines can share the bot and the channel: each handles its
+own runs. `orch-discord.timer` looks for messages every 30 seconds (every minute on Windows), so an answer takes up to that
+long. The spec is in `docs/specs/2026-12-16-discord-answers.md`.
+
 ### Turn-end reports (MCP)
 
 `hooks/orch_mcp.py` is a small MCP server (stdio, standard library only) that `install.sh` registers at user scope
@@ -384,11 +479,9 @@ one-line pointer to an unread handoff.
 ## Install
 
 Requirements: Linux or Windows, Python 3.8 or newer (Ubuntu 20.04 has 3.8, so keep the scripts 3.8-compatible), and herdr for
-the takeover.
+the takeover. From the clone:
 
 ```bash
-git clone https://github.com/Bogzx/claude-context-handoff.git
-cd claude-context-handoff
 ./install.sh                          # this machine, Linux or Windows (Git Bash)
 ./install.sh user@host2 user@host3   # other machines over ssh (Linux hosts)
 ```
@@ -403,7 +496,7 @@ runs `context-handoff-install.py`, which merges the hooks and env into `~/.claud
 same script. It is idempotent and backs up the settings to `settings.json.bak-<timestamp>`
 whenever it changes them. It adds:
 
-- `env`: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=633000`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=400000`
+- `env`: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=633000`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=400000`, unless you have set them
 - `hooks`: `python3 ~/.claude/hooks/context-handoff.py` on SessionStart (matcher `^(startup|clear|compact)$`),
   PostToolUse and Stop. Existing hooks are left alone.
 
@@ -413,7 +506,19 @@ Account 2 shares the hooks and settings: `claude-acc` symlinks `~/.claude-2/sett
 to `~/.claude`. Its MCP servers live in its own `~/.claude-2/.claude.json`, which is why `install.sh` registers `orch`
 in each account.
 
+Several accounts are optional: `claude-acc` is the author's own small wrapper and isn't in this repo. Without it you have
+account 1, and everything else works the same.
+
+`~/.claude/skills/orchestrate` and `~/.claude/skills/worker` are replaced at every install, so rename skills of your own that
+have those names. Your rules for agents belong in your `~/.claude/CLAUDE.md`, which the skills defer to.
+
 To change the hook, edit it here, commit, then run both install commands above.
+
+### Uninstall
+
+`./uninstall.sh` (Linux) stops the timers and removes the hooks, `orch`, the skills, the MCP server and the settings it
+added. Your handoffs and decision logs in `~/.claude/handoffs` stay, and so does `~/.config/orch`. On Windows, unregister the
+tasks (below), then run `python ~/.claude/hooks/context-handoff-install.py --remove`.
 
 ### Windows
 
