@@ -18,7 +18,7 @@ them (`ORCH_DISCORD_API` there points the tests to their fake). A notify command
 
 Sending
 - AC1. `orch ask` sends one message: machine, pane, the question (at most 600 characters), the options numbered from 1
-  with their danger, the default and its time if there is one, and the `orch answer` line for SSH.
+  with their danger, and the default and its time if there is one.
 - AC2. Also sent: `respawn-failed` on the last try or when nothing will retry it, `account-failed`, `respawn-dialog`,
   `orch-missing`, `orch-blocked`, `orch-stopped`, `orch-not-acting` and `test`. Not sent: everything else, such as
   `run-ended`, `spill` and a failure the watchdog will retry.
@@ -69,9 +69,10 @@ Machines
   every 30 seconds, one at a time.
 
 Reading it on a phone
-- AC21. A question or an alert starts with a bold line that says what it is, so the phone's notification does too. Blank
-  lines separate the parts. Pane, machine, shell command and ping come last, in small grey text. The ping is there however
-  long the rest is.
+- AC21. A question or an alert starts with a bold line that says what it is, so the phone's notification does too, and
+  its text follows right under it. Blank lines separate the other parts. One line of small grey text ends it: pane,
+  machine, how to answer, and the ping, which is there however long the rest is. No shell command: the owner chose this
+  layout on 2026-12-16.
 - AC22. Each option has its own line, and a dangerous one says that its full name has to be typed. What is shown of a name is
   what has to be typed: Markdown in it is escaped.
 - AC23. `status` has a bold line per run, then the goal, the workers, the open questions and the last report, each apart.
@@ -91,7 +92,6 @@ A question:
 
 ```
 **❓ Question**
-
 Merge PR #4 and deploy it?
 
 **1.** Wait
@@ -99,15 +99,13 @@ Merge PR #4 and deploy it?
 
 Goes to **Wait** at 18:30 unless you answer.
 
--# Reply to this message with a number or in your own words.
--# w1:p0 on desktop · `orch answer q1a2b3c4d "<answer>"` · @owner
+-# w1:p0 on desktop · reply with a number or your own words · @owner
 ```
 
 An alert:
 
 ```
 **⚠️ Takeover waits at a dialog**
-
 trust this folder?
 
 -# w1:p0 on desktop · @owner

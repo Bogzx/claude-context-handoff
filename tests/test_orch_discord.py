@@ -349,7 +349,7 @@ def test_a_question_says_everything_needed_to_answer_it(box, discord, thread):  
     assert "box1" in text and BOSS in text and "Which way?" in text
     assert text.count("x") >= 500 and "x" * 600 not in text  # cut at 600 characters in all
     assert re.search(r"1\W+Wait", text) and re.search(r"2\W+Deploy it.*deploy", text)
-    assert box.orch.clock(q["default_at"]) in text and f"orch answer {q['id']}" in text
+    assert box.orch.clock(q["default_at"]) in text and "orch answer" not in text
 
 
 def test_a_question_without_options_or_default_says_neither(box, discord, thread):  # AC1
@@ -1197,23 +1197,23 @@ def test_a_question_is_laid_out_in_parts(box, discord, thread):  # AC21, AC22
     ask(box, discord, thread, *DEPLOY, "--default", "Wait", "--by", "+2h")
     [q] = box.questions()
     assert discord.sent(thread)[-1]["content"] == (
-        "**❓ Question**\n\nMerge PR #4?\n\n"
+        "**❓ Question**\nMerge PR #4?\n\n"
         "**1.** Wait\n**2.** Deploy it ⚠️ deploy: type the full name\n\n"
         f"Goes to **Wait** at {box.orch.clock(q['default_at'])} unless you answer.\n\n"
-        "-# Reply to this message with a number or in your own words.\n"
-        f"-# {BOSS} on box1 · `orch answer {q['id']} \"<answer>\"` · <@{OWNER}>")
+        f"-# {BOSS} on box1 · reply with a number or your own words · <@{OWNER}>")
 
 
 def test_a_question_without_options_offers_no_number(box, discord, thread):  # AC21
     ask(box, discord, thread, text="What name?")
-    assert "\n-# Reply to this message to answer.\n" in discord.sent(thread)[-1]["content"]
+    text = discord.sent(thread)[-1]["content"]
+    assert text.endswith(f"\n\n-# {BOSS} on box1 · reply to answer · <@{OWNER}>")
 
 
 def test_an_alert_is_laid_out_in_parts(box, discord, thread):  # AC21
     box.orch.emit("respawn-dialog", "Takeover waits at a dialog", f"{W1}: trust this folder?", W1,
                   push=True)
     assert discord.sent(thread)[-1]["content"] == (
-        "**⚠️ Takeover waits at a dialog**\n\ntrust this folder?\n\n"
+        "**⚠️ Takeover waits at a dialog**\ntrust this folder?\n\n"
         f"-# {W1} on box1 · <@{OWNER}>")
 
 
