@@ -865,6 +865,17 @@ def test_a_first_attempt_that_died_is_retried(world, failed):
     assert len(failed.spawned) == 1
 
 
+def test_attempts_that_die_without_a_word_count_and_end_in_an_alert(world, failed):
+    failed.write(tries=0, failed=None, created=T0, trying=T0)
+    for _ in range(6):
+        world.t += world.orch.RETRY_BUSY + 60
+        world.run("watchdog")
+
+    assert [json.loads(c[-1])["tries"] for c in failed.spawned] == [1, 2]  # the third try is the last
+    [event] = [e for e in world.events() if e["kind"] == "respawn-failed"]
+    assert "needs you" in event["body"] and json.loads(failed.path.read_text())["tries"] == 3
+
+
 def test_the_watchdog_leaves_a_takeover_that_began_while_it_looked(world, failed, monkeypatch):
     failed.write()
 

@@ -977,7 +977,10 @@ def retry_takeovers(ags, dry_run):
         if rec.get("trying") and at - rec["trying"] < RETRY_BUSY:
             busy.add(rec["pane"])
             continue
+        died = bool(rec.pop("trying", None))  # without a word, which counts as a failure
+        rec["tries"] = (rec.get("tries") or 0) + died
         step = retry_step(rec, ags.get(rec["pane"]), at)
+        spent = died and step == "wait" and rec["tries"] >= TAKEOVER_TRIES
         if step == "go":
             busy.add(rec["pane"])
         if dry_run:
@@ -993,6 +996,12 @@ def retry_takeovers(ags, dry_run):
                 save(path, dict(rec, trying=at))
             elif step == "drop":
                 path.unlink(missing_ok=True)
+            elif spent:
+                save(path, dict(rec, failed=at))
+        if spent:
+            emit("respawn-failed", "Handoff respawn failed",
+                 f"{rec['pane']}: its takeover ended {rec['tries']} times without finishing, so it "
+                 f"needs you; handoff in {rec['dir']}", rec["pane"], push=True)
         if step == "go":
             orch_os.spawn_detached([sys.executable, str(HOOK), "--respawn",
                                     json.dumps(dict(rec, retry=True))], stdin=subprocess.DEVNULL,

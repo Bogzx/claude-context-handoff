@@ -317,6 +317,7 @@ def test_one_line_may_hold_several_decisions(hook, run):
     ("replaces D1's limit only.", set()),
     ("replaces **D1**'s limit only.", set()),
     ("replaces **D1**.", {"D1"}),
+    ("proposed change (replaces D1 if approved); not adopted.", set()),
     ('rejected proposal: "Replaces D1". D1 stays.', set()),
     ('user: "use the new one". Replaces D1.', {"D1"}),
     ("keeps to D1, D2 and D3.", set()),
@@ -1414,6 +1415,30 @@ def test_a_retry_leaves_a_session_that_was_cleared_alone(hook, takeover, herdr_s
     assert hook.respawn(job) is False
 
     assert typed(calls) == [] and killed == [] and record_of(hook) is None
+
+
+def test_a_retry_notices_a_clear_while_it_waits(hook, takeover, herdr_stub, monkeypatch):
+    calls, _ = herdr_stub
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+    stub = Path(hook.shutil.which("herdr"))
+
+    def sleep(seconds):  # the user runs /clear in leave()'s first pause
+        if seconds == 3:
+            stub.write_text(stub.read_text().replace('"value": "s1"', '"value": "cleared"'))
+    monkeypatch.setattr(hook.time, "sleep", sleep)
+
+    assert hook.respawn(dict(takeover.job, retry=True, name="w1", tries=1)) is False
+    assert typed(calls) == [] and record_of(hook) is None
+
+
+def test_a_handoff_archived_by_an_attempt_that_failed_is_found(hook, takeover, herdr_stub,
+                                                               monkeypatch):
+    def full(lineage):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(hook, "seal", full)
+    assert hook.respawn(takeover.job) is False
+    assert record_of(hook)["saved"] == str(Path(takeover.job["dir"]) / "gen-01.md")
 
 
 def test_a_takeover_that_dies_after_the_handoff_was_consumed_can_be_found(hook, takeover,

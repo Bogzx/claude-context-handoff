@@ -82,7 +82,7 @@ IDS = (r"(?:\*\*)?D\d+[a-z]?\b(?:\*\*)?"
 QUOTED = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d")
 ENDS = re.compile(r"(?:^|[.,:;(\u2013\u2014-])[\s*]*(?:this )?"
                   r"(?:no longer in force|replaces|supersedes)\b"
-                  rf"[\s:]*({IDS})(?!\**['\u2019]s)", re.I)
+                  rf"[\s:]*({IDS})(?!\**(?:['\u2019]s|\s+(?:if|once|unless|when)\b))", re.I)
 LISTED = re.compile(rf"^\s{{0,3}}(?:[-*+]\s+)?{IDS}", re.M)
 ROOT = Path.home() / ".claude" / "handoffs"
 SEALED = ".decisions.sealed"  # the log as of the last handoff, for the append-only check
@@ -861,6 +861,10 @@ def respawn(job):
                 and (last.get("time") or 0) >= (job.get("created") or 0)):
             return postpone(f"{len(last['background_tasks'])} background task(s) were started "
                             "after the handoff")
+        if job.get("retry"):  # asked last: /clear keeps the process
+            agent = pane_agent() or {}
+            if (agent.get("agent_session") or {}).get("value") != job.get("session"):
+                return leave_alone(agent)
         herdr("agent", "prompt", pane, "/exit")
         for sig, wait in ((None, 20), (signal.SIGTERM, 10),
                           (getattr(signal, "SIGKILL", signal.SIGTERM), 5)):  # no SIGKILL on Windows
@@ -897,9 +901,6 @@ def respawn(job):
         else:
             there = None
             agent = json.loads(herdr("agent", "get", pane).stdout)["result"]["agent"]
-            session = (agent.get("agent_session") or {}).get("value")
-            if job.get("retry") and session != job.get("session"):  # /clear keeps the process
-                return leave_alone(agent)
             name = job["name"] = agent.get("name")
             if not resume:
                 record(trying=time.time())  # with the name, if this process dies
@@ -922,10 +923,14 @@ def respawn(job):
             elif not (lineage / "handoff.md").exists():
                 return fail(f"{lineage / 'handoff.md'} vanished before the respawn")
             else:
-                saved = consume(lineage,
-                                f"takeover by {name or 'an unnamed agent'} in herdr pane {pane}")
-                job["saved"] = str(saved)
-                record(trying=time.time())  # or nobody finds it if this process dies now
+                saved = lineage / f"gen-{len(list(lineage.glob('gen-*.md'))) + 1:02d}.md"
+                try:
+                    consume(lineage,
+                            f"takeover by {name or 'an unnamed agent'} in herdr pane {pane}")
+                finally:
+                    if saved.exists():  # or nobody finds it if the rest fails
+                        job["saved"] = str(saved)
+                        record(trying=time.time())
             # Typed into the pane's shell, like the original launch; the env prefix keeps the
             # account that claude-acc selected (or the one queued by orch account), and the
             # lineage, for this session only.
