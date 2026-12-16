@@ -289,14 +289,12 @@ def untabled(text):
     return "\n".join(out)
 
 
-def laid_out(cfg, icon, title, parts, event, small=""):
-    """An alert: what it is in bold, its parts, and in small text at the end where it comes from
-    and the ping. The end is never cut."""
-    head = f"**{icon} {fit(plain(title), 200)}**\n\n"
-    where = " on ".join(filter(None, [event.get("pane"), cfg["machine"]]))
-    foot = f"\n\n{small or '-# '}{where} · " + (
-        f'`orch answer {event["id"]} "<answer>"` · ' if event["kind"] == "ask" else "")
-    foot += f"<@{cfg['user']}>"
+def laid_out(cfg, icon, title, parts, pane, how=""):
+    """An alert: what it is in bold, its parts, and a small last line with where it comes from, how
+    to answer and the ping. That line is never cut."""
+    head = f"**{icon} {fit(plain(title), 200)}**\n"
+    where = " on ".join(filter(None, [pane, cfg["machine"]]))
+    foot = "\n\n-# " + " · ".join(filter(None, [where, how, f"<@{cfg['user']}>"]))
     body = "\n\n".join(p for p in parts if p)
     return head + fit(body, LIMIT - len(head) - len(foot)) + foot
 
@@ -332,17 +330,17 @@ def question_text(cfg, event):
             f" {WARNS} {danger}: type the full name" if danger != "none" else ""))
     default = event.get("default") and (f"Goes to **{plain(event['default'])}** at "
                                         f"{orch.clock(event['default_at'])} unless you answer.")
-    how = "with a number or in your own words" if options else "to answer"
+    how = "reply with a number or your own words" if options else "reply to answer"
     return laid_out(cfg, ASKS, "Question", [
         fit(untabled(event.get("question") or event["body"]), QUESTION_CHARS), "\n".join(options),
-        default], event, f"-# Reply to this message {how}.\n-# ")
+        default], event.get("pane"), how)
 
 
 def alert_text(cfg, event):
     body, pane = event["body"], f"{event['pane']}: " if event.get("pane") else ""
     body = body[len(pane):] if body.startswith(pane) else body  # the end says it
     return laid_out(cfg, BELL if event["kind"] == "test" else WARNS, event["title"],
-                    [untabled(body)], event)
+                    [untabled(body)], event.get("pane"))
 
 
 def send(cfg, event):
