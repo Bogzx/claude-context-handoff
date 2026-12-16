@@ -909,16 +909,7 @@ def cmd_wait(args):
 
 
 def shell_in(pane):
-    """"free" when the pane's shell waits for a command, "busy" when something runs in it, "gone"
-    when there is no such pane, None when herdr doesn't say."""
-    try:
-        out = herdr("pane", "process-info", "--pane", pane, timeout=20)
-        if "pane_not_found" in out.stdout + out.stderr:
-            return "gone"
-        info = json.loads(out.stdout)["result"]["process_info"]
-        return "free" if info["foreground_process_group_id"] == info["shell_pid"] else "busy"
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        return None
+    return orch_os.shell_in(herdr, pane)
 
 
 def at_dialog(pane):
@@ -936,13 +927,15 @@ def claude_of(pid, pane):
 
 
 def retry_step(rec, agent, at):
-    """What to do about a failed takeover (context-handoff.py keeps it): "go", "wait" or "drop"."""
+    """What to do about a failed takeover (context-handoff.py keeps it): "go", "wait" or "drop".
+    For an old session that was opened again, `rec` gets the process it runs in now."""
     pane, saved = rec["pane"], rec.get("saved")
-    if (at - (rec.get("failed") or 0) > RETRY_FOR
+    failed = rec.get("failed") or 0  # none: it died without a word
+    if (at - (rec.get("created") or failed) > RETRY_FOR
             or not Path(saved or Path(rec["dir"]) / "handoff.md").exists()):
         return "drop"
     if (rec.get("tries") or 0) >= TAKEOVER_TRIES:
-        return "wait"  # for the owner. Kept, or the next turn end would start over
+        return "wait"  # for the owner
     if not agent:
         return {"free": "go", "gone": "drop"}.get(shell_in(pane), "wait")
     if agent.get("agent_status") == "blocked" or not_typable(pane) or at_dialog(pane):
@@ -951,11 +944,24 @@ def retry_step(rec, agent, at):
     idle = agent.get("agent_status") in ("idle", "done")
     turn = status_of(pane)
     turn = turn if turn.get("session") == session else {}
-    if not saved:  # the old agent, which wouldn't exit; one the user reopened has its turn end
-        if session != rec.get("session") or not claude_of(rec["pid"], pane):
+    if not saved:  # the old agent, which wouldn't exit
+        if session != rec.get("session"):
             return "drop"
-        return "go" if idle and not turn.get("background_tasks") else "wait"
-    ours = load(ROOT / "state" / f"{session}.json").get("dir") == rec["dir"]
+        if not idle or turn.get("background_tasks"):
+            return "wait"
+        if not claude_of(rec["pid"], pane):  # opened again: its next turn end comes first
+            if (turn.get("event") != "Stop" or (turn.get("time") or 0) <= failed
+                    or not claude_of(turn.get("pid"), pane)):
+                return "wait"
+            rec.update(pid=turn["pid"], args=turn.get("relaunch") or rec.get("args") or [])
+            if not rec.get("account") and str(turn.get("account")).isdigit():  # where it runs now
+                env = {k: v for k, v in (rec.get("env") or {}).items() if k != "CLAUDE_CONFIG_DIR"}
+                if turn["account"] != "1":
+                    env["CLAUDE_CONFIG_DIR"] = str(account_dir(turn["account"]))
+                rec["env"] = env
+        return "go"
+    ours = (session != rec.get("session")  # that one has the same lineage
+            and load(ROOT / "state" / f"{session}.json").get("dir") == rec["dir"])
     return "go" if ours and idle and turn.get("event") != "Stop" else "drop"
 
 
@@ -963,7 +969,8 @@ def retry_takeovers(ags, dry_run):
     """Watchdog: start failed takeovers again, detached. Returns the panes where one is under way."""
     at, busy = now(), set()
     for path in sorted((ROOT / "takeovers").glob("*.json")):
-        rec = load(path)
+        found = load(path)
+        rec = dict(found)
         if not rec.get("pane"):
             continue
         if rec.get("trying") and at - rec["trying"] < RETRY_BUSY:
@@ -975,13 +982,20 @@ def retry_takeovers(ags, dry_run):
         if dry_run:
             if step == "go":
                 print(f"would retry the takeover in {rec['pane']}")
-        elif step == "go":
-            save(path, dict(rec, trying=at))
+            continue
+        with open(path.with_name(".lock"), "w") as lock:  # shared with the turn ends
+            orch_os.lock(lock)
+            if load(path) != found:  # a turn end or another pass started one meanwhile
+                busy.add(rec["pane"])
+                continue
+            if step == "go":
+                save(path, dict(rec, trying=at))
+            elif step == "drop":
+                path.unlink(missing_ok=True)
+        if step == "go":
             orch_os.spawn_detached([sys.executable, str(HOOK), "--respawn",
                                     json.dumps(dict(rec, retry=True))], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif step == "drop":
-            path.unlink(missing_ok=True)
     return busy
 
 
@@ -1060,8 +1074,9 @@ def cmd_watchdog(args):
     claudes = pane_claudes()
     spill_pass(ags, claudes, args.dry_run)
     # One thing at a time in a pane: its retry first.
-    idle_switches({p: a for p, a in ags.items() if p not in retried}, claudes, args.dry_run)
-    default_answers(ags, args.dry_run)  # first: the loop below may save the runs it loads
+    others = {p: a for p, a in ags.items() if p not in retried}
+    idle_switches(others, claudes, args.dry_run)
+    default_answers(others, args.dry_run)  # first: the loop below may save the runs it loads
     state_path = ROOT / "watchdog.json"
     state = load(state_path)
     at = now()

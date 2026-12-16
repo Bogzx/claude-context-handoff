@@ -81,12 +81,14 @@ stopped:
 
 - the pane is empty and its shell waits for a command: it starts the new agent;
 - the new agent is up but never got its prompt: it sends the prompt;
-- the old agent would not exit and is idle: it tries the whole takeover again.
+- the old agent would not exit and is idle: it tries the whole takeover again. If the user opened that session again,
+  it waits until the session has ended a turn.
 
 It waits while something else runs in the pane or a dialog is open. It drops the job when there is nothing left to do:
-someone else's agent is in the pane, the new agent has worked already, the handoff was read by a `/clear`, or 24 hours
-have passed. A session that the user opened again takes over at its next turn end. After three failures with the same
-handoff it is left to the owner; each failure alerts and says which try it was and what was in the pane.
+another session is in the pane, the new agent has worked already, the handoff was read by a `/clear`, or 24 hours have
+passed. Only the watchdog retries. The old session's turn end starts a takeover again only for a handoff written after
+the failure, and never while one runs in the pane. After three failures with the same handoff it is left to the owner;
+each failure alerts and says which try it was and what was in the pane.
 
 The watchdog's systemd unit has `KillMode=process`, because by default systemd would end the retry with the unit. On
 Windows a pane without an agent is only retried if herdr reports its foreground process group; that is not tested.
@@ -466,7 +468,7 @@ All under `~/.claude/handoffs/`:
   - `in-force.md`: the decisions that still bind, and `.in-force.sealed`, its copy as of the last handoff.
 - `state/<session-id>.json`: per-session lineage and stage timestamps (`dir`, `soft`, `urgent`, `stop_*`,
   `respawned`). Files older than 7 days are deleted.
-- `takeovers/<pane>.json`: a failed takeover that the watchdog retries.
+- `takeovers/<pane>.json`: a takeover while it runs, and after it failed, when the watchdog retries it.
 - `respawn.log`: takeovers, postponements and failures.
 - `agents/<pane>.json`: each herdr agent's latest turn end (session, background tasks, last message, account, pid,
   relaunch flags) and its latest `report`.
