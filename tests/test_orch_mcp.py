@@ -90,12 +90,17 @@ def test_report_role_comes_from_the_run(mcp):
     assert saved["role"] == "worker" and saved["tests"][0]["passed"] == 40
 
 
-def test_a_report_replaces_the_one_before_it(mcp):
-    mcp(call(1, "report", {"summary": "one", "state": "waiting_on_owner",
-                           "waiting_on": [{"who": "owner", "what": "the deploy"}]}))
-    mcp(call(2, "report", {"summary": "two", "state": "working"}))
-    saved = json.loads((mcp.root / "agents" / "w1-p0.json").read_text())["report"]
-    assert saved["summary"] == "two" and "waiting_on" not in saved
+def test_a_report_carries_nothing_over_from_an_earlier_versions_one(mcp):
+    path = mcp.root / "agents" / "w1-p0.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"pane": PANE, "last": "done", "report": {
+        "time": time.time(), "summary": "old", "roadmap": [{"title": "x", "status": "next"}]}}))
+
+    mcp(call(1, "report", {"summary": "new", "state": "working"}))
+
+    saved = json.loads(path.read_text())
+    assert saved["last"] == "done" and saved["report"]["summary"] == "new"
+    assert not {"roadmap", "roadmap_time"} & set(saved["report"])
 
 
 @pytest.mark.parametrize("arguments, error", [

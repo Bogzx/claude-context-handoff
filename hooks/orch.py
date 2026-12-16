@@ -809,7 +809,8 @@ def cmd_status(args):
     print(table(views, at))
     for q in (run or {}).get("questions") or []:
         if not q.get("answered"):
-            print(f"open question {q['id']} ({clock(q['time'], True)}): {first_line(q['text'], 160)}")
+            print(f"open question {q.get('id') or '(no id)'} ({clock(q.get('time') or 0, True)}): "
+                  f"{first_line(q.get('text') or '', 160)}")
     return 0
 
 

@@ -70,6 +70,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(orch, "CONFIG", tmp_path / "config" / ".env")
     monkeypatch.setattr(orch, "_TAILNET_NAME", ["box1"])  # as if `tailscale status` said so
     monkeypatch.delenv("ORCH_NOTIFY_CMD", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
     w.agent(BOSS, "idle", seq=1)
     return w
 
@@ -863,6 +864,33 @@ def test_the_asker_closes_a_question_answered_in_its_chat_without_prompting_itse
     [q] = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"]
     assert q["answer"] == "yes, merge" and q["answered"] == world.t
     assert world.events()[-1]["kind"] == "answer" and "prompted" not in capsys.readouterr().out
+
+
+def test_an_answer_from_another_pane_prompts_the_asker_or_records_nothing(world, monkeypatch):
+    start_run(world)
+    world.run("ask", "Go?")
+    path = world.root / "runs" / "w1-p0.json"
+    [q] = json.loads(path.read_text())["questions"]
+    monkeypatch.setenv("HERDR_PANE_ID", W1)
+    with monkeypatch.context() as m:
+        m.setattr(world.orch, "prompt", lambda pane, text: False)
+        with pytest.raises(SystemExit):
+            world.run("answer", q["id"], "yes")
+    assert json.loads(path.read_text())["questions"][0]["answered"] is None
+
+    world.run("answer", q["id"], "yes")
+
+    assert [pane for pane, _ in world.prompts] == [BOSS]
+
+
+def test_status_shows_a_question_from_before_questions_had_ids(world, capsys):
+    start_run(world)
+    path = world.root / "runs" / "w1-p0.json"
+    path.write_text(json.dumps(dict(json.loads(path.read_text()),
+                                    questions=[{"time": T0, "text": "OK to deploy?"}])))
+
+    assert world.run("status") == 0
+    assert "OK to deploy?" in capsys.readouterr().out
 
 
 def test_status_lists_the_open_questions_with_their_ids(world, capsys):
