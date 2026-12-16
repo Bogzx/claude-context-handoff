@@ -439,6 +439,14 @@ def takeover_path(pane):
     return ROOT / "takeovers" / f"{pane.replace(':', '-')}.json"
 
 
+def write_takeover(path, data):
+    """In one step: a turn end that reads half a record would start a second takeover."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(json.dumps(data))
+    orch_os.replace(tmp, path)
+
+
 def status_path(pane):
     return ROOT / AGENTS / f"{pane.replace(':', '-')}.json"
 
@@ -686,7 +694,7 @@ def start_respawn(data, lineage, model):
         orch_os.lock(lock)
         if time.time() - (load(path).get("trying") or 0) < RETRY_BUSY:
             return False  # its retry began just now, and takes this handoff
-        path.write_text(json.dumps({**job, "trying": time.time()}))
+        write_takeover(path, {**job, "trying": time.time()})
     orch_os.spawn_detached([sys.executable, os.path.abspath(__file__), "--respawn", json.dumps(job)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
@@ -717,10 +725,8 @@ def respawn(job):
         return orch_os.comm(pid) == "claude"
 
     def record(**fields):
-        path = takeover_path(pane)
-        path.parent.mkdir(parents=True, exist_ok=True)
         kept = {k: v for k, v in job.items() if k not in ("retry", "trying")}
-        path.write_text(json.dumps({**kept, "saved": job.get("saved"), **fields}))
+        write_takeover(takeover_path(pane), {**kept, "saved": job.get("saved"), **fields})
 
     def keep():
         """Keep a failed takeover for the watchdog. Returns what happens next, for the alert."""
@@ -847,6 +853,8 @@ def respawn(job):
             return postpone("the agent is waiting at an approval or question dialog")
         if in_agents_view():
             return postpone("the pane shows Claude's agents view: nothing is typed there")
+        if at_dialog():  # one that herdr calls idle: /exit and its Enter would answer it
+            return postpone("the agent is at a dialog")
         last = load(status_path(pane))
         if (last.get("session") == job.get("session") and last.get("background_tasks")
                 and (last.get("time") or 0) >= (job.get("created") or 0)):
@@ -955,8 +963,13 @@ def respawn(job):
             time.sleep(2)  # let the input box settle, or a late dialog show, before prompting
             if ready():
                 break
-        if there and not ours(pane_agent() or {}):  # asked now: at a dialog its hook hasn't run
-            return leave_alone(pane_agent())
+        if resumed:  # asked now: at a dialog its hook hasn't run
+            for _ in range(10):  # someone can have started another one meanwhile
+                if ours(pane_agent() or {}):
+                    break
+                time.sleep(1)
+            else:
+                return leave_alone(pane_agent())
         if name:
             herdr("agent", "rename", pane, name)
         if resume:

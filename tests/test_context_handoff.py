@@ -64,6 +64,10 @@ elif args[:2] == ["pane", "run"]:
     st["phase"] = "gone" if cfg.get("launch_fails") else "new"
     st["new"] = cfg.get("new", st["new"])
     st["dialog"] = bool(cfg.get("screen"))
+    lineage = args[3].split("HANDOFF_LINEAGE=")[-1].split()[0]
+    if "HANDOFF_LINEAGE=" in args[3] and not cfg.get("someone_else"):  # its SessionStart hook
+        state = here.parent / "handoffs" / "state" / "s2.json"
+        state.write_text(json.dumps({"dir": lineage}))
 path.write_text(json.dumps(st))
 sys.exit(rc)
 """
@@ -1457,6 +1461,38 @@ def test_a_turn_end_yields_to_a_retry_that_began_meanwhile(hook, takeover, turn_
     monkeypatch.setattr(hook.orch_os, "lock", watchdog_first)
 
     assert turn_end() == [] and record_of(hook)["tries"] == 1
+
+
+def test_a_retry_prompts_nobody_who_came_after_its_launch(hook, takeover, herdr_stub, tmp_path):
+    calls, configure = herdr_stub
+    configure(someone_else=True)
+    pane_is(tmp_path, "gone")
+
+    assert hook.respawn(dict(takeover.job, retry=True, name="w1", tries=1)) is False
+
+    assert prompts(calls) == [] and not [c for c in calls() if c[:2] == ["agent", "rename"]]
+
+
+def test_a_takeover_never_answers_a_dialog_of_the_old_agent(hook, takeover, herdr_stub, tmp_path):
+    calls, configure = herdr_stub
+    configure(screen=TRUST_NARROW)
+    (tmp_path / "bin" / "state.json").write_text(json.dumps(
+        {"phase": "old", "new": "idle", "dialog": True}))  # herdr calls it idle
+
+    assert hook.respawn(takeover.job) is False
+
+    assert typed(calls) == [] and (Path(takeover.job["dir"]) / "handoff.md").exists()
+
+
+def test_a_takeovers_record_is_never_half_written(hook, takeover, monkeypatch):
+    path = hook.takeover_path(PANE)
+    hook.write_takeover(path, {"trying": 1})
+    seen = []
+    replace = hook.orch_os.replace
+    monkeypatch.setattr(hook.orch_os, "replace",
+                        lambda *a: seen.append(json.loads(path.read_text())) or replace(*a))
+    hook.write_takeover(path, {"trying": 2})
+    assert seen == [{"trying": 1}] and record_of(hook) == {"trying": 2}
 
 
 def test_a_retry_takes_no_new_agent_for_the_old_one(hook, takeover, herdr_stub, tmp_path,
