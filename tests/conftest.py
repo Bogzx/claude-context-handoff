@@ -41,25 +41,13 @@ if os.name == "nt":
         "test_account_switch_now_resumes_the_session_on_the_other_account": LINE,
         "test_new_starts_an_orchestrator_with_its_brief_log_and_run": LINE,
         "test_dry_run_prints_every_step_and_changes_nothing": LINE,
-        "test_retry_on_another_account_restarts_claude_after_nobody_trusted_the_folder": LINE,
-        "test_health_says_whether_a_start_can_work_here": "Windows looks for claude, not claude-acc",
-        "test_pair_keeps_a_private_token_and_prints_the_pairing_string": "file modes",
-        "test_pairing_stores_the_token_and_sends_a_test_push": "file modes",
-        "test_health_says_how_full_the_machine_is": "no load average",
     }
     SKIP_PREFIX = {
-        "test_a_machine_without_a_readable_meminfo_has_no_capacity": "no load average",
         "test_points_need_a_capture_from_before_the_window_opened": "no time.tzset",
         "test_report_lists_every_known_account_and_points_of_the_last_hour_and_today": "no time.tzset",
     }
     SKIP_COLON = {
         "test_usage_has_the_api_shape_and_points_per_period",
-        "test_a_runs_hours_stop_at_its_end_and_max_workers_comes_from_its_settings",
-        "test_a_running_runs_hours_count_to_now_not_its_end",
-        "test_the_fleet_has_the_run_cost_from_the_background_pass_only",
-        "test_a_run_whose_lead_spent_long_before_the_default_period_still_has_week_points",
-        "test_a_state_push_carries_the_run_cost",
-        "test_an_earlier_session_with_no_account_doesnt_hide_the_agents_account",
         "test_points_are_null_while_the_window_opened_before_the_capture_began",
         "test_points_come_back_with_the_first_window_opened_after_the_capture_began",
         "test_a_reading_with_no_capture_time_has_no_points",

@@ -156,6 +156,7 @@ def test_clear_consumes_the_handoff_into_the_same_lineage(hook, run):
     [lineage] = lineages(hook)
     write_handoff(lineage, "STATE OF THE WORK\n")
     append(lineage / "decisions.md", "- D1 2026-10-26 14:00, user: \"keep it\". Kept it.\n")
+    append(lineage / hook.IN_FORCE, "- D1 a decision\n")
     assert run("Stop", tokens=450_000) is None  # handoff and log written: nothing to ask
 
     out = run("SessionStart", session="s2", source="clear")
@@ -235,6 +236,62 @@ def test_stop_blocks_once_when_the_log_has_no_new_entries(hook, run):
     assert run("Stop", tokens=450_000) is None
 
 
+def listed(hook, run, entries, in_force):
+    """A lineage at its second handoff: D1-D3 were in force at the first one."""
+    run("PostToolUse", tokens=450_000)
+    [lineage] = lineages(hook)
+    append(lineage / "decisions.md", "- D1 a\n- D2 b\n- D3 c\n")
+    append(lineage / hook.IN_FORCE, "- D1 a\n- **D2** b\n- D3 c\n")
+    hook.seal(lineage)
+    append(lineage / "decisions.md", entries)
+    (lineage / hook.IN_FORCE).write_text(in_force)
+    write_handoff(lineage)
+    return lineage
+
+
+def test_stop_blocks_once_when_a_decision_left_the_list_unexplained(hook, run):
+    lineage = listed(hook, run, "- D4 user: replaces D2.\n", "- D3 c\n- D4 d\n")
+
+    out = run("Stop", tokens=450_000)
+
+    assert out["decision"] == "block"
+    assert "D1 left the list" in out["reason"]  # D2 is named by D4
+    assert str(lineage / hook.IN_FORCE_SEALED) in out["reason"]
+    assert run("Stop", tokens=450_000) is None
+
+
+def test_a_decision_the_log_ends_may_leave_the_list(hook, run):
+    listed(hook, run, "- D4 agent: no longer in force: D1, D2, the work is done.\n", "- D3 c\n")
+
+    assert run("Stop", tokens=450_000) is None
+
+
+def test_stop_blocks_when_the_list_was_never_filled(hook, run):
+    run("PostToolUse", tokens=450_000)
+    [lineage] = lineages(hook)
+    append(lineage / "decisions.md", "- D1 a decision\n")
+    write_handoff(lineage)
+
+    assert "in-force.md is empty" in run("Stop", tokens=450_000)["reason"]
+
+
+def test_the_list_may_empty_out_but_not_grow_past_its_limit(hook, run):
+    lineage = listed(hook, run, "- D4 agent: ends D1, D2, D3.\n", "# Decisions in force\n")
+    assert hook.log_problem(lineage) is None
+
+    (lineage / hook.IN_FORCE).write_text("- D4 " + "x" * hook.IN_FORCE_LIMIT)
+
+    assert "over its 10,000" in run("Stop", tokens=450_000)["reason"]
+
+
+def test_the_notice_keeps_status_out_of_the_log_and_the_threshold_is_400k(hook, run):
+    assert hook.SOFT == 400_000
+    assert run("PostToolUse", tokens=399_999) is None
+    context = run("PostToolUse", tokens=400_000)["hookSpecificOutput"]["additionalContext"]
+    [lineage] = lineages(hook)
+    assert "Status is not a decision" in context and str(lineage / hook.IN_FORCE) in context
+
+
 def test_state_from_the_flat_layout_gets_a_fresh_notice(hook, run):
     state = hook.ROOT / "state" / "s1.json"
     state.parent.mkdir(parents=True)
@@ -286,6 +343,7 @@ def test_herdr_stop_passes_the_sessions_lineage_to_the_respawn(hook, run, monkey
     assert lineage.name.startswith("w1-p1-")
     write_handoff(lineage)
     append(lineage / "decisions.md", "- D1 a decision\n")
+    append(lineage / hook.IN_FORCE, "- D1 a decision\n")
 
     out = run("Stop", tokens=450_000, effort={"level": "xhigh"})
 
@@ -323,6 +381,7 @@ def takeover(hook, tmp_path, monkeypatch, herdr_stub):
     lineage = hook.new_lineage(hook.ROOT / "work-proj", "s1")
     write_handoff(lineage)
     append(lineage / "decisions.md", "- D1 a decision\n")
+    append(lineage / hook.IN_FORCE, "- D1 a decision\n")
     transcript = tmp_path / "s1.jsonl"
     transcript.write_text("")
     job = {"pane": PANE, "pid": os.getpid(), "dir": str(lineage),  # pid: not claude, not signalled
@@ -485,28 +544,33 @@ def test_active_goal(hook, tmp_path, lines, goal):
     assert hook.active_goal(str(transcript)) == goal
 
 
-def test_takeover_of_a_large_log_reads_its_index_and_the_latest_generations(hook, takeover,
-                                                                          herdr_stub):
+def test_takeover_of_a_large_log_reads_the_list_in_force_and_the_last_generation(hook, takeover,
+                                                                                herdr_stub):
     calls, _ = herdr_stub
     lineage = Path(takeover.job["dir"])
     old = "".join(f"- **D{n}** 2026-11-04, agent: decision {n} " + "x" * 600 + "\n"
-                  for n in range(2, 130))  # past RECENT_LIMIT with generation 1
+                  for n in range(2, 80))
     append(lineage / "decisions.md", old + "\n## Generation 2: takeover\n- **D80** latest\n")
-    hook.seal(lineage)
+    append(lineage / hook.IN_FORCE, "- D5 (user): never deploy\n")
 
     takeover()
 
     [prompt] = prompts(calls)
-    index = lineage / "decisions-index.md"
-    assert str(index) in prompt
     lines = (lineage / "decisions.md").read_text().splitlines()
     start = lines.index("## Generation 2: takeover") + 1  # the generation that just finished
-    assert f"from line {start} to the end" in prompt
-    text = index.read_text()
-    assert "- **D1** a decision" not in text  # "- D1" without bold still counts as an entry
-    assert "- D1 a decision" in text and "- **D80** latest" in text
-    assert max(len(x) for x in text.splitlines()) <= 160 + 60  # the header line is longer
-    assert "\n## Generation 2: takeover\n" in text and "takeover by w1 in herdr pane" in text
+    assert f"read the decisions in force {lineage / hook.IN_FORCE}, then" in prompt
+    assert f"from line {start} to the end" in prompt and "in full" not in prompt
+    assert (lineage / hook.IN_FORCE_SEALED).read_text().endswith("- D5 (user): never deploy\n")
+
+
+def test_a_large_log_from_before_the_list_is_read_from_its_last_generation(hook, tmp_path):
+    (tmp_path / "decisions.md").write_text("# Log\n## Generation 1\n- D1 " + "x" * 40_000
+                                           + "\n## Generation 2: t\n- D2 b\n## Generation 3: t\n")
+
+    reading = hook.log_reading(tmp_path)
+
+    assert "from line 4 to the end" in reading
+    assert "no list of decisions in force yet" in reading
 
 
 def test_takeover_prompt_carries_the_panes_orch_run(hook, takeover, herdr_stub):
@@ -698,6 +762,7 @@ def test_a_pending_idle_switch_asks_for_the_handoff_at_the_turn_end(hook, in_run
                                       big())["reason"]
     write_handoff(lineage)
     append(lineage / "decisions.md", "- D1 moved to account 2\n")
+    append(lineage / hook.IN_FORCE, "- D1 a decision\n")
     out = in_run(entry("user", "go on", uuid="p3"), tool("Write"), RESULT, big())
     assert "takes over this pane" in out["systemMessage"]
     [args] = started
@@ -803,6 +868,7 @@ def test_a_queued_account_switch_applies_at_the_takeover(hook, run, monkeypatch,
     [lineage] = lineages(hook)
     write_handoff(lineage)
     append(lineage / "decisions.md", "- D1 a decision\n")
+    append(lineage / hook.IN_FORCE, "- D1 a decision\n")
 
     run("Stop", tokens=450_000)
 

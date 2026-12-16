@@ -163,20 +163,6 @@ def environ(pid):
                 if "=" in x)
 
 
-def running(pid):
-    """Whether a process with this pid exists. Not os.kill(pid, 0) on Windows: signal 0 is
-    CTRL_C_EVENT there, and any other number terminates the process."""
-    if WINDOWS:
-        return pid in _table()
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-    return True
-
-
 def spawn_detached(command, **kw):
     """Start a process that outlives this one and the claude above it. On Windows it keeps a hidden
     console, so the herdr calls it makes don't each flash a window, and leaves claude's job object

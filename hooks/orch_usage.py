@@ -1,4 +1,4 @@
-"""orch usage: Claude account windows and tokens per agent, for orch and the owner's app.
+"""orch usage: Claude account windows and tokens per agent, for orch.
 
 `orch usage capture` runs from the statusline command on every refresh, with the statusline
 JSON on stdin. It keeps the account's latest rate-limit windows in ~/.claude/handoffs/usage.json

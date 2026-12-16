@@ -14,8 +14,9 @@ Outside herdr, SessionStart (clear/compact) injects the handoff into the fresh c
 
 Each piece of work gets a lineage folder that the agents taking it over share,
 ~/.claude/handoffs/<project>/<pane>-<started>-<session>/: handoff.md (the current state,
-rewritten each time), decisions.md (an append-only decision log across all of them) and
-gen-NN.md (consumed handoffs). A takeover passes the folder on through HANDOFF_LINEAGE; a
+rewritten each time), decisions.md (an append-only decision log across all of them),
+in-force.md (one line per decision that still binds, edited in place) and gen-NN.md (consumed
+handoffs). A takeover passes the folder on through HANDOFF_LINEAGE; a
 /clear or compaction that consumes a pending handoff keeps it; any other start begins a new
 one at its first notice.
 
@@ -66,11 +67,12 @@ SOFT = tokens_env("HANDOFF_SOFT_TOKENS", 400_000)
 URGENT = tokens_env("HANDOFF_URGENT_TOKENS", COMPACT - 50_000)
 INLINE_LIMIT = 9_000  # Claude Code caps injected context at 10,000 characters
 FULL_LOG_LIMIT = 30_000  # a decision log up to this size is read in full at a takeover
-RECENT_LIMIT = 60_000  # past it, the index plus the latest generations, up to about this size
-INDEX_WIDTH = 160  # characters of each entry's first line kept in the index
-ENTRY = re.compile(r"\s{0,3}(?:[-*]\s+)?(?:\*\*)?D\d+\b")  # "- **D12** ...", "D12. ..."
+IN_FORCE_LIMIT = 10_000  # characters the list of decisions in force may have
+ENTRY = re.compile(r"^\s{0,3}(?:[-*]\s+)?(?:\*\*)?(D\d+[a-z]?)\b", re.M)  # "- **D12** ...", "D12. ..."
 ROOT = Path.home() / ".claude" / "handoffs"
 SEALED = ".decisions.sealed"  # the log as of the last handoff, for the append-only check
+IN_FORCE = "in-force.md"  # the decisions that still bind, one line each
+IN_FORCE_SEALED = ".in-force.sealed"  # that list as of the last handoff
 POLICY = "Context handoff policy (configured by the user in ~/.claude/settings.json)"
 IN_HERDR = os.environ.get("HERDR_ENV") == "1" and bool(os.environ.get("HERDR_PANE_ID"))
 AGENTS_VIEW = re.compile(r"(?:^|· )claude agents$")  # the terminal title of Claude's agents view
@@ -95,27 +97,44 @@ paraphrase; reference files instead of pasting large content.
 
 LOG_RULES = """\
 Decisions and ruled-out approaches go in the decision log at {log}, not in the handoff. The \
-log covers this piece of work across every agent that takes it over. Each new agent reads an \
-index of it (the first line of every entry) and the latest generations in full, so the first \
-line of an entry says on its own what was decided and by whom. It is append-only: earlier entries are never edited, shortened or removed, and a \
+log covers this piece of work across every agent that takes it over. It is append-only: \
+earlier entries are never edited, shortened or removed, and a \
 decision that changes gets a new entry naming the one it replaces. One entry per decision, \
 numbered D1, D2, ... continuing from the last one: date and time, who decided (the user, \
 quoted verbatim, or the agent), what was chosen or ruled out, and why, with the evidence \
-behind a ruled-out approach. Before the handoff is written, the log holds every decision this \
-session made or learned: the user's instructions and choices, the agent's own design \
-decisions, and the approaches ruled out."""
+behind a ruled-out approach. Status is not a decision: takeover checks, finished tasks, \
+merges, test results, waits armed or stopped and who works on what go in the handoff's \
+Progress and Environment, not in the log. Before the handoff is written, the log holds every \
+decision this session made or learned: the user's instructions and choices, the agent's own \
+design decisions, and the approaches ruled out.
+
+The decisions that still bind are listed in {in_force}, which the next agent reads instead of \
+the older log. It is edited in place, not rewritten from memory: a line per decision, "D12 \
+(user): what it says", that can be followed without opening the log; the user's standing rules \
+come first. A line leaves the list only when its decision was replaced or no longer affects \
+the remaining work, and a new log entry names it ("no longer in force: D3, D7, because ..."). \
+The list stays under {limit} characters."""
 
 LOG_HEADER = """\
 # Decision log
 
-Started {started}. It covers this piece of work across every agent that takes it over. Each \
-new agent reads its index (the first line of every entry) and the latest generations in full, \
-so an entry's first line says what was decided and by whom. Append-only: entries are never edited, shortened or removed, \
+Started {started}. It covers this piece of work across every agent that takes it over. \
+Append-only: entries are never edited, shortened or removed, \
 and a decision that changes gets a new entry naming the one it replaces. Each entry: D<n>, \
 date and time, who decided (the user, quoted verbatim, or the agent), what was chosen or ruled \
-out, and why.
+out, and why. Status (takeover checks, finished tasks, merges, test results, waits) goes in the \
+handoff, not here. The decisions that still bind are listed in in-force.md next to this file; \
+an entry that ends one names it.
 
 ## Generation 1
+"""
+
+IN_FORCE_HEADER = """\
+# Decisions in force
+
+One line per decision in decisions.md that still binds, edited in place. A line leaves only \
+when a new log entry names its D-number.
+
 """
 
 AFTER_HERDR = ("After writing it, the agent ends its turn. A fresh agent with the same settings "
@@ -208,7 +227,9 @@ def clock(ts):
 
 
 def structure(lineage):
-    return f"{TEMPLATE}\n\n{LOG_RULES.format(log=lineage / 'decisions.md')}"
+    rules = LOG_RULES.format(log=lineage / "decisions.md", in_force=lineage / IN_FORCE,
+                             limit=f"{IN_FORCE_LIMIT:,}")
+    return f"{TEMPLATE}\n\n{rules}"
 
 
 def soft_message(tokens, lineage):
@@ -245,34 +266,67 @@ def new_lineage(base, session, pane=None):
     lineage.mkdir(parents=True, exist_ok=True)
     (lineage / "decisions.md").write_text(
         LOG_HEADER.format(started=time.strftime("%Y-%m-%d %H:%M")))
+    (lineage / IN_FORCE).write_text(IN_FORCE_HEADER)
     seal(lineage)
     return lineage
 
 
 def seal(lineage):
     shutil.copyfile(lineage / "decisions.md", lineage / SEALED)
+    if (lineage / IN_FORCE).exists():  # not in a lineage from before the list
+        shutil.copyfile(lineage / IN_FORCE, lineage / IN_FORCE_SEALED)
+
+
+def read(path):
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
 
 
 def log_problem(lineage):
-    """What keeps the decision log from being ready for the next agent, if anything."""
-    try:
-        sealed = (lineage / SEALED).read_text(errors="replace").rstrip()
-    except OSError:
+    """What keeps the decision log and the list of decisions in force from being ready for the
+    next agent, if anything."""
+    log, sealed = lineage / "decisions.md", lineage / SEALED
+    if not sealed.exists():
         return None
-    try:
-        log = (lineage / "decisions.md").read_text(errors="replace")
-    except OSError:
-        log = ""
-    if not log.startswith(sealed):
-        return (f"no longer starts with its content as of the last handoff, kept in "
-                f"{lineage / SEALED}, so earlier entries were edited or removed. They are "
-                "restored from that copy, and a change to one goes in a new entry that names "
-                "the entry it replaces.")
-    if log.rstrip() == sealed:
-        return ("has no entries from this session. Every decision this session made or "
-                "learned goes in it, by the rules at its top; if there were none, one line "
-                "says so.")
-    return None
+    text, before = read(log), read(sealed).rstrip()
+    problems = []
+    if not text.startswith(before):
+        problems.append(
+            f"The decision log {log} no longer starts with its content as of the last handoff, "
+            f"kept in {sealed}, so earlier entries were edited or removed. They are restored "
+            "from that copy, and a change to one goes in a new entry that names the entry it "
+            "replaces.")
+    elif text.rstrip() == before:
+        problems.append(
+            f"The decision log {log} has no entries from this session. Every decision this "
+            "session made or learned goes in it, by the rules at its top; if there were none, "
+            "one line says so.")
+    path = lineage / IN_FORCE
+    listed = read(path)
+    ids = set(ENTRY.findall(listed))
+    ids_before = set(ENTRY.findall(read(lineage / IN_FORCE_SEALED)))
+    if not ids and not ids_before and ENTRY.search(text):
+        problems.append(
+            f"The list of decisions in force {path} is empty. The next agent reads it instead "
+            "of the older log, so every decision that still binds gets a line there, with its "
+            "D-number.")
+    named = set(re.findall(r"\bD\d+[a-z]?\b", text[len(before):]))
+    gone = ids_before - ids - named
+    if gone:
+        names = ", ".join(sorted(gone, key=lambda d: int(re.sub(r"\D", "", d))))
+        problems.append(
+            f"{names} left the list of decisions in "
+            f"force {path} and no new log entry says why. Each goes back on the list (its line "
+            f"is in {lineage / IN_FORCE_SEALED}), or a new log entry names it and says why it "
+            "no longer binds.")
+    if len(listed) > IN_FORCE_LIMIT:
+        problems.append(
+            f"The list of decisions in force {path} has {len(listed):,} characters, over its "
+            f"{IN_FORCE_LIMIT:,}. Lines are shortened, and decisions that no longer affect the "
+            "remaining work leave it, named in a new log entry.")
+    return " ".join(problems) or None
 
 
 def pending(base):
@@ -293,42 +347,23 @@ def consume(lineage, how):
     return gen
 
 
-def write_index(lineage):
-    """decisions-index.md: the first line of every log entry, under its generation."""
-    log = lineage / "decisions.md"
-    out = [f"# Index of {log}", "",
-           (f"The first line of each entry, cut at {INDEX_WIDTH} characters, in log order. Look "
-            "an entry up in the log by its D-number before relying on it.")]
-    for line in log.read_text(errors="replace").splitlines():
-        if line.startswith("## Generation"):
-            out += ["", line]
-        elif ENTRY.match(line):
-            text = line.strip()
-            out.append(text if len(text) <= INDEX_WIDTH else text[:INDEX_WIDTH - 1] + "\u2026")
-    index = lineage / "decisions-index.md"
-    index.write_text("\n".join(out) + "\n")
-    return index
-
-
 def log_reading(lineage):
-    """What a new agent reads of the decision log: all of it while it is small, else its index
-    and the latest generations (the one just finished, and the one before it if that fits)."""
+    """What a new agent reads of the decision log: all of it while it is small, else the list of
+    decisions in force and the generation that just finished."""
     log = lineage / "decisions.md"
     text = log.read_text(errors="replace")
     if len(text.encode()) <= FULL_LOG_LIMIT:
         return f"the decision log {log} in full"
-    lines = text.splitlines(keepends=True)
-    starts = [i for i, line in enumerate(lines) if line.startswith("## Generation")]
+    starts = [i for i, line in enumerate(text.splitlines(), 1)
+              if line.startswith("## Generation")]
     # The last header is the generation starting now; the one before it just finished.
-    candidates = starts[-3:-1] if len(starts) >= 2 else starts[:1] or [0]
-    start = candidates[-1]
-    for i in candidates:
-        if len("".join(lines[i:]).encode()) <= RECENT_LIMIT:
-            start = i
-            break
-    return (f"the decision log's index {write_index(lineage)} (the first line of every entry), "
-            f"then the log {log} from line {start + 1} to the end (the latest generations, in "
-            "full); look older entries up in the log by D-number when they bear on the work")
+    start = starts[-2] if len(starts) >= 2 else 1
+    recent = (f"the decision log {log} from line {start} to the end (the generation that just "
+              "finished); search the older part by D-number or keyword when it bears on the work, "
+              "and don't read it through")
+    if ENTRY.search(read(lineage / IN_FORCE)):
+        return f"the decisions in force {lineage / IN_FORCE}, then {recent}"
+    return f"{recent} (it has no list of decisions in force yet: {lineage / IN_FORCE})"
 
 
 def status_path(pane):
@@ -781,7 +816,7 @@ def respawn(job):
             accounts = load(path)
             if (accounts.get("switch") or {}).get(pane, {}).get("account") == account:
                 accounts["switch"].pop(pane)
-                if job.get("reason"):  # moved by the spill rule: the app shows it
+                if job.get("reason"):  # moved by the spill rule: orch status shows it
                     accounts.setdefault("moved", {})[pane] = {
                         "account": account, "time": time.time(), "how": "handoff",
                         "reason": job["reason"]}
@@ -815,7 +850,7 @@ def threshold(event, data, base, state_path):
         state["stop_log"] = True
         save()
         return {"decision": "block", "systemMessage": "Handoff written; the decision log is not.",
-                "reason": f"{POLICY}: the decision log {lineage / 'decisions.md'} {problem}"}
+                "reason": f"{POLICY}: {problem}"}
     if event == "Stop" and IN_HERDR and written and "respawned" not in state:
         tasks = data.get("background_tasks") or []
         if tasks:  # exiting would kill them; the Stop after the last one ends retries
