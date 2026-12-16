@@ -77,9 +77,9 @@ Buttons, slash commands, starting or stopping runs, writing to a worker directly
 ## Design
 
 - `respawn-failed` events say with `final` whether anything will try again (AC2).
-- The reply of AC15 is the pane's `last` from `agents/<pane>.json` once the session's transcript shows the message as a
-  `user` entry or a `queued_command` attachment, and the turn ended after that. A `queue-operation` entry only means that
-  it waits. Each delivered message carries its Discord id for this.
+- The reply of AC15 is the last text of the turn in the session's transcript that holds the message, as a `user` entry or a
+  `queued_command` attachment, up to the next prompt. A `queue-operation` entry only means that the message waits. Each
+  delivered message carries its Discord id for this, and the transcript is read from where it ended at the delivery.
 - `hooks/orch_discord.py`, standard library only: `send(event)` and `poll()`, over Discord's REST API. Buttons would need
   a connection that is always open. Reading the text of messages in a server needs the bot's Message Content intent.
 - Both `emit` functions start the send as a separate process, so AC3 holds by construction.

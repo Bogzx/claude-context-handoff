@@ -34,6 +34,8 @@ if args[:2] == ["agent", "list"]:
     print(json.dumps({{"result": {{"agents": list(cfg["agents"].values())}}}}))
 elif args[:2] == ["agent", "get"]:
     print(json.dumps({{"result": {{"agent": cfg["agents"].get(args[2], {{}})}}}}))
+elif args[:2] == ["agent", "read"]:
+    print(cfg["screens"].get(args[2], ""))
 elif args[:2] == ["agent", "prompt"]:
     if args[2] in cfg["refuse"]:
         sys.exit(1)
@@ -124,6 +126,10 @@ class Discord:
         parts = [unquote(p) for p in path.strip("/").split("/")]
         if (method, path) == ("GET", "/applications/@me"):
             return 200, {"id": BOT, "flags": self.intent}
+        if (method, path) == ("GET", "/users/@me"):
+            return 200, {"id": BOT, "bot": True}
+        if (method, path) == ("GET", f"/guilds/7007/members/{BOT}"):
+            return 200, {"user": {"id": BOT}, "roles": ["8008"]}
         if (method, path) == ("GET", "/users/@me/guilds"):
             return 200, [{"id": "7007", "name": "Home", "permissions": str(self.permissions)}]
         if parts[0] != "channels" or parts[1] not in self.channels:
@@ -211,7 +217,7 @@ class Machine:
         self.bin.mkdir(parents=True)
         (self.bin / "herdr").write_text(HERDR.format(python=sys.executable, here=str(self.bin)))
         (self.bin / "herdr").chmod(0o755)
-        self.fleet = {"agents": {}, "refuse": []}
+        self.fleet = {"agents": {}, "refuse": [], "screens": {}}
         self.env = home / ".config" / "orch" / ".env"
         self.env.parent.mkdir(parents=True)
         self.env.write_text(f"ORCH_MACHINE={name}\nORCH_DISCORD_TOKEN={TOKEN}\n"
@@ -421,6 +427,35 @@ def test_an_alert_waits_for_the_rate_limit(box, discord, thread):  # AC3
     discord.status_for = lambda method, path: left.pop() if left and method == "POST" else None
     box.run("ask", "OK?")
     assert "OK?" in discord.sent(thread)[-1]["content"] and box.events("discord-failed") == []
+
+
+def test_an_alert_waits_out_a_long_rate_limit_without_holding_up_the_poll(
+        box, discord, monkeypatch):  # AC3
+    box.start_run()
+    box.enter()
+    monkeypatch.setitem(sys.modules, "orch", box.orch)
+    monkeypatch.delitem(sys.modules, "orch_discord", raising=False)
+    import orch_discord
+    cfg = dict(orch_discord.settings(), machine="box1")
+    left, slept = [64, 64], []
+    real = orch_discord.call_once
+
+    def limited(*args):
+        if left:
+            raise orch_discord.DiscordError("HTTP 429", 429, left.pop())
+        return real(*args)
+
+    def sleep(seconds):
+        slept.append(seconds)
+        with open(box.root / "discord.json.lock", "a") as f:
+            assert box.orch.orch_os.try_lock(f)  # nobody waits for this
+    monkeypatch.setattr(orch_discord, "call_once", limited)
+    monkeypatch.setattr(orch_discord.time, "sleep", sleep)
+
+    orch_discord.send(cfg, {"kind": "respawn-failed", "title": "Failed", "body": "for good",
+                            "pane": BOSS})
+
+    assert slept == [64, 64] and "for good" in discord.sent()[-1]["content"]
 
 
 def test_a_question_that_could_not_be_sent_is_sent_later_once(box, discord, thread):  # AC3
@@ -696,7 +731,7 @@ def test_only_the_owner_counts(box, discord, thread, user):  # AC6
 
 # --- delivery ---------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("stuck", ["refused", "blocked", "gone"])
+@pytest.mark.parametrize("stuck", ["refused", "blocked", "gone", "at a dialog herdr calls idle"])
 @pytest.mark.parametrize("what", ["an answer", "a message"])
 def test_a_message_waits_for_an_agent_it_cannot_reach(box, discord, thread, stuck, what):  # AC11
     asked = ask(box, discord, thread, "--option", "Merge", "--option", "Wait")
@@ -704,8 +739,11 @@ def test_a_message_waits_for_an_agent_it_cannot_reach(box, discord, thread, stuc
         box.refuse(BOSS)
     elif stuck == "blocked":  # typing would answer its dialog
         box.agent(BOSS, "blocked")
-    else:
+    elif stuck == "gone":
         box.fleet["agents"].pop(BOSS)
+        box.save_fleet()
+    else:
+        box.fleet["screens"][BOSS] = "Proceed?\n Yes\n No\n Esc to cancel"
         box.save_fleet()
     before = len(discord.sent(thread))
     said = (discord.say(thread, "1", reply_to=asked) if what == "an answer"
@@ -719,12 +757,59 @@ def test_a_message_waits_for_an_agent_it_cannot_reach(box, discord, thread, stuc
     assert "wait" in told["content"].lower()
 
     box.refuse()
+    box.fleet["screens"] = {}
     box.agent(BOSS, "idle")
     box.poll()
     box.poll()
 
     assert len(box.prompts()) == 1
     assert (said, CHECK if what == "an answer" else EYES) in discord.reactions
+
+
+@pytest.mark.parametrize("what", ["a message", "an answer"])
+@pytest.mark.parametrize("then", ["stopped", "replaced"])
+def test_a_run_that_ends_during_the_look_gets_nothing(box, discord, thread, then, what):  # AC17
+    asked = ask(box, discord, thread)
+    discord.say(thread, "one more thing", reply_to=asked if what == "an answer" else None)
+
+    def status_for(method, path):  # the run ends just after its thread was read
+        if method == "GET" and path == f"/channels/{CHANNEL}/messages" and not ended:
+            ended.append(1)
+            run = box.root / "runs" / "w1-p0.json"
+            data = json.loads(run.read_text())
+            data.update({"ended": box.t} if then == "stopped" else {"created": box.t + 1})
+            run.write_text(json.dumps(data))
+    ended = []
+    discord.status_for = status_for
+    box.poll()
+    box.poll()
+    assert ended and box.prompts() == []
+
+
+def test_the_mark_of_the_last_answer_is_made_up_for(box, discord):  # AC10, AC19
+    """Nothing else is open by then."""
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    said = discord.say(CHANNEL, "main", reply_to=discord.sent(CHANNEL)[-1]["id"])
+    discord.status_for = lambda method, path: 500 if method == "PUT" else None
+    box.poll()
+    discord.status_for = lambda method, path: None
+    box.poll()
+    assert (said, CHECK) in discord.reactions and len(box.prompts()) == 1
+    asked = len(discord.requests)
+    box.poll()
+    assert len(discord.requests) == asked
+
+
+def test_a_message_deleted_before_its_mark_is_let_go(box, discord):  # AC19
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    discord.say(CHANNEL, "main", reply_to=discord.sent(CHANNEL)[-1]["id"])
+    discord.status_for = lambda method, path: 404 if method == "PUT" else None
+    box.poll()
+    asked = len(discord.requests)
+    box.poll()
+    assert len(discord.requests) == asked
 
 
 def test_a_failed_mark_delivers_nothing_twice(box, discord, thread):  # AC12
@@ -912,6 +997,69 @@ def test_the_end_of_the_turn_before_is_not_the_answer(box, discord, thread):  # 
     assert "Three of five." in discord.sent(thread)[-1]["content"]
 
 
+def says(text):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def asked_and_read(box, discord, thread):
+    discord.say(thread, "how far are you?")
+    box.poll()
+    box.transcript(BOSS, {"type": "user", "message": {"content": "an older turn"}})
+    box.transcript(BOSS, {"type": "user", "message": {"content": delivered(box)}})
+    return len(discord.sent(thread))
+
+
+def test_the_answer_is_that_turns_even_if_another_one_ended_since(box, discord, thread):  # AC15
+    before = asked_and_read(box, discord, thread)
+    box.transcript(BOSS, says("Three of five."), {"type": "user", "isMeta": True, "message": {
+        "content": "Stop hook feedback"}}, says("Three of five, reported."),
+        {"type": "user", "message": {"content": "<task-notification>done"}}, says("Merged PR 12."))
+    box.t += MINUTE
+    box.turn_end(BOSS, "Merged PR 12.")
+    box.poll()
+    [reply] = discord.sent(thread)[before:]
+    assert reply["content"] == "Three of five, reported."
+
+
+def test_the_next_sessions_turn_is_not_the_answer(box, discord, thread):  # AC15
+    """A takeover came right after the turn."""
+    before = asked_and_read(box, discord, thread)
+    box.transcript(BOSS, says("Three of five."))
+    box.t += MINUTE
+    box.turn_end(BOSS, "I read the handoff.", session="the-next-one")
+    box.poll()
+    [reply] = discord.sent(thread)[before:]
+    assert reply["content"] == "Three of five."
+
+
+def test_the_answer_of_a_turn_with_a_lot_of_output_comes_back(box, discord, thread):  # AC15
+    before = asked_and_read(box, discord, thread)
+    for _ in range(3):
+        box.transcript(BOSS, {"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": "x" * (1 << 20)}]}})
+    box.transcript(BOSS, says("Three of five."))
+    box.t += MINUTE
+    box.turn_end(BOSS, "Three of five.")
+    box.poll()
+    assert [m["content"] for m in discord.sent(thread)[before:]] == ["Three of five."]
+
+
+def test_the_transcript_of_another_accounts_folder_is_found(box, discord, thread,
+                                                            monkeypatch):  # AC15
+    """On Windows each account has its own projects folder."""
+    before = asked_and_read(box, discord, thread)
+    own = box.home / ".claude-2" / "projects"
+    own.parent.mkdir()
+    (box.home / ".claude" / "projects").rename(own)
+    monkeypatch.setattr(box.orch.orch_os, "account_dir", lambda account: box.home / f".claude-{account}")
+    box.t += MINUTE
+    box.turn_end(BOSS, "Three of five.")
+    status = box.root / "agents" / "w1-p0.json"
+    status.write_text(json.dumps(dict(json.loads(status.read_text()), account="2")))
+    box.poll()
+    assert [m["content"] for m in discord.sent(thread)[before:]] == ["Three of five."]
+
+
 def test_a_long_turn_is_said_once_and_still_answered(box, discord, thread):  # AC15
     discord.say(thread, "how far are you?")
     box.poll()
@@ -1022,6 +1170,15 @@ def test_the_check_says_that_all_is_well(box, discord, capsys):  # AC20
     assert "general" in capsys.readouterr().out and discord.sent() == []
 
 
+def denied_in_the_channel(box, discord):
+    discord.channels[CHANNEL]["permission_overwrites"] = [
+        {"id": "7007", "type": 0, "allow": "0", "deny": str(PERMISSIONS["Add Reactions"])},
+        {"id": "8008", "type": 0, "allow": str(PERMISSIONS["Add Reactions"]), "deny": "0"},
+        {"id": "9", "type": 0, "allow": "0", "deny": str(PERMISSIONS["Send Messages"])},
+        {"id": BOT, "type": 1, "allow": "0", "deny": str(PERMISSIONS["Create Public Threads"])}]
+    return "permissions: Create Public Threads\n"  # that one only: a role gives reactions back
+
+
 def wrong_token(box, discord):
     box.env.write_text(box.env.read_text().replace(TOKEN, "wrong"))
     return "ORCH_DISCORD_TOKEN"
@@ -1047,7 +1204,8 @@ def no_threads(box, discord):
     return "Create Public Threads"
 
 
-@pytest.mark.parametrize("broken", [wrong_token, wrong_channel, no_user, no_intent, no_threads])
+@pytest.mark.parametrize("broken", [wrong_token, wrong_channel, no_user, no_intent, no_threads,
+                                    denied_in_the_channel])
 def test_the_check_names_what_is_missing(box, discord, capsys, broken):  # AC20
     name = broken(box, discord)
     assert box.run("discord", "check") == 1

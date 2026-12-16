@@ -42,6 +42,7 @@ STATE = ROOT / "discord.json"
 API = "https://discord.com/api/v10"
 TIMEOUT = 10  # seconds for one request
 RATE_TRIES = 5  # for one request that Discord's rate limit holds back
+SEND_PATIENCE = 30 * 60  # seconds an alert waits for it, in its own process
 RESEND = 60  # seconds after which a question that isn't in Discord is sent again
 LIMIT = 2000  # characters in a message
 QUESTION_CHARS = 600
@@ -260,6 +261,19 @@ def alert_text(cfg, event):
 
 
 def send(cfg, event):
+    """send_once, after the long waits that Discord's rate limit asks for."""
+    waited = 0
+    while True:
+        try:
+            return send_once(cfg, event)
+        except DiscordError as e:
+            waited += e.wait
+            if e.code != 429 or waited > SEND_PATIENCE:
+                raise
+            time.sleep(e.wait)
+
+
+def send_once(cfg, event):
     """Post an alert, in its run's thread. A question's message is kept to match the replies."""
     run = orch.run_of(event["pane"])[0] if event.get("pane") else None
     where = thread_of(cfg, run) if run else cfg["channel"]
@@ -285,9 +299,9 @@ def resend(cfg, run):
         if (q.get("id") and q["id"] not in known and not q.get("answered")
                 and orch.now() - q["time"] > RESEND):
             pane = q.get("pane") or run["orchestrator"]
-            send(cfg, dict(q, kind="ask", pane=pane, body=q["text"],
-                           question=q["text"][:QUESTION_CHARS],
-                           title=f"Question from {pane} on {cfg['machine']}"))
+            send_once(cfg, dict(q, kind="ask", pane=pane, body=q["text"],
+                                question=q["text"][:QUESTION_CHARS],
+                                title=f"Question from {pane} on {cfg['machine']}"))
 
 
 # --- what the owner wrote ---------------------------------------------------------------------
@@ -340,7 +354,7 @@ def entries_for(cfg, m, tid, key, channel, state):
     text = (m.get("content") or "").strip()
     if m["author"]["id"] != cfg["user"] or m.get("type") not in (0, 19) or not text:
         return []
-    base = {"id": m["id"], "where": tid}
+    base = {"id": m["id"], "where": tid, "run": key}
     if channel and text.lower() == "status":
         return [reply_entry(base, "", status="*")]
     ref = (m.get("message_reference") or {}).get("message_id")
@@ -443,7 +457,11 @@ def status_for(cfg, key):
 # --- delivering -------------------------------------------------------------------------------
 
 def put_mark(cfg, entry):
-    react(cfg, entry["where"], entry["id"], entry["mark"])
+    try:
+        react(cfg, entry["where"], entry["id"], entry["mark"])
+    except DiscordError as e:
+        if e.code != 404:  # 404: the owner deleted the message
+            raise
     change_entry(entry["id"], mark=None)
 
 
@@ -463,13 +481,21 @@ def deliver(cfg, entry, ags, blocked):
     uid, pane = entry["id"], entry["pane"]
     if pane in blocked:
         return
+    if entry.get("run"):  # looked up now: the run can have ended since this poll began
+        run = orch.load_run(entry["run"].rpartition("@")[0])
+        if not orch.active(run) or run_key(run) != entry["run"]:
+            post(cfg, entry["where"], OVER, reply_to=uid)
+            return drop_entry(uid)
     if entry["kind"] == "answer" and answered(entry["qid"]):
         _, q = orch.find_question(entry["qid"])
         post(cfg, entry["where"], f"{entry['qid']} is closed: it was answered "
              f"{(q or {}).get('answer')!r}.", reply_to=uid)
         return drop_entry(uid)
-    if (ags.get(pane) or {}).get("agent_status") not in PROMPTABLE:
+    if (ags.get(pane) or {}).get("agent_status") not in PROMPTABLE or orch.at_dialog(pane):
         return wait(cfg, entry, blocked)
+    session = ((ags.get(pane) or {}).get("agent_session") or {}).get("value")
+    path = transcript(session, pane)
+    offset = path.stat().st_size if path else 0  # the turn comes after this
     change_entry(uid, state="delivering")
     if entry["kind"] == "answer":
         try:
@@ -482,37 +508,77 @@ def deliver(cfg, entry, ags, blocked):
     if not sent:
         change_entry(uid, state="waiting")
         return wait(cfg, entry, blocked)
-    session = ((ags.get(pane) or {}).get("agent_session") or {}).get("value")
     mark = dict(entry, mark=CHECK if entry["kind"] == "answer" else EYES)
     change_entry(uid, state="done" if entry["kind"] == "answer" else "sent", mark=mark["mark"],
-                 at=orch.now(), session=session)
+                 at=orch.now(), session=session, offset=offset)
     put_mark(cfg, mark)
 
 
-def turn_began(entry):
-    """When the session's transcript shows the message as a turn, else None. A queue-operation
-    entry only means that it waits."""
-    path = orch.transcript_path(entry.get("session"))
-    for record in orch.tail_records(path, 1 << 20) if path else []:
-        queued = (record.get("attachment") or {}).get("type") == "queued_command"
-        if (record.get("type") == "user" or queued) and f"Discord message {entry['id']}" in (
-                json.dumps(record)):
-            return datetime.fromisoformat(
-                record["timestamp"].replace("Z", "+00:00")).timestamp()
-    return None
+def transcript(session, pane):
+    """The session's transcript, or None. On Windows each account has its own projects folder."""
+    if not session:
+        return None
+    account = orch.status_of(pane).get("account") or "1"
+    return orch.transcript_path(session) or next(
+        (orch_os.account_dir(account) / "projects").glob(f"*/{session}.jsonl"), None)
+
+
+def starts_turn(record):
+    """A prompt: no tool result, no hook's feedback and nothing of a subagent."""
+    if record.get("type") != "user" or record.get("isMeta") or record.get("isSidechain"):
+        return False
+    content = (record.get("message") or {}).get("content")
+    return isinstance(content, str) or not any(
+        isinstance(c, dict) and c.get("type") == "tool_result" for c in content or [])
+
+
+def turn_of(entry):
+    """(when it began, its last text, whether another one followed) for the turn that took the
+    message in, or None. A queue-operation record only means that the message waits."""
+    path, began, text = transcript(entry.get("session"), entry["pane"]), None, ""
+    if not path:
+        return None
+    with open(path, "rb") as f:
+        f.seek(entry.get("offset") or 0)
+        for line in f:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # it is being written
+            if not isinstance(record, dict):
+                continue
+            queued = (record.get("attachment") or {}).get("type") == "queued_command"
+            if began is None:
+                if (starts_turn(record) or queued) and f"[Discord message {entry['id']}]" in (
+                        json.dumps(record)):
+                    began = datetime.fromisoformat(
+                        record["timestamp"].replace("Z", "+00:00")).timestamp()
+            elif starts_turn(record):
+                return began, text, True
+            elif record.get("type") == "assistant" and not record.get("isSidechain"):
+                said = [c.get("text") or "" for c in (record.get("message") or {}).get("content")
+                        or [] if isinstance(c, dict) and c.get("type") == "text"]
+                text = next((s.strip() for s in reversed(said) if s.strip()), text)
+    return (began, text, False) if began is not None else None
 
 
 def track(cfg, entry):
     """The orchestrator's last message of the turn that handled the message comes back."""
-    began = turn_began(entry)
-    status = orch.status_of(entry["pane"])
-    if began and status.get("event") == "Stop" and (status.get("time") or 0) > began:
-        post(cfg, entry["where"], (status.get("last") or "(no message)")[:REPLY_CHARS],
-             reply_to=entry["id"])
-        change_entry(entry["id"], state="done")
-    elif not entry.get("long") and orch.now() - entry["at"] >= STILL_WORKING:
+    turn, status = turn_of(entry), orch.status_of(entry["pane"])
+    if turn:
+        began, text, followed = turn
+        same = status.get("session") in (None, entry.get("session"))
+        # Another session in the pane means that this one ended, and its last turn with it.
+        ended = followed or not same or (status.get("event") == "Stop"
+                                         and (status.get("time") or 0) > began)
+        if ended:
+            text = text or (status.get("last") if same and not followed else "") or "(no message)"
+            post(cfg, entry["where"], text[:REPLY_CHARS], reply_to=entry["id"])
+            return change_entry(entry["id"], state="done")
+    if not entry.get("long") and orch.now() - entry["at"] >= STILL_WORKING:
         post(cfg, entry["where"], f"{entry['pane']} is still working on it.", reply_to=entry["id"])
         change_entry(entry["id"], long=True)
+    return None
 
 
 def handle(cfg, entry, ags, blocked):
@@ -584,7 +650,7 @@ def poll(cfg):
         state = read()
         outside = [q for q, e in state["questions"].items()
                    if e["channel"] == cfg["channel"] and not answered(q)]
-        if not (runs or state["threads"] or outside):
+        if not (runs or state["threads"] or outside or state["inbox"]):
             return 0
         errors = []
         for key, run in runs.items():
@@ -641,7 +707,7 @@ def check(env=None):
 
 
 def lacking(cfg, channel):
-    """The permissions of the bot in the channel's server that are missing."""
+    """The permissions that the bot misses in the channel."""
     guilds = call(cfg, "GET", "/users/@me/guilds") or []
     guild = next((g for g in guilds if g["id"] == channel.get("guild_id")), None)
     if not guild:
@@ -649,6 +715,16 @@ def lacking(cfg, channel):
     have = int(guild.get("permissions") or 0)
     if have & ADMINISTRATOR:
         return []
+    # The channel's own settings win: those for everyone, then for the bot's roles, then for it.
+    me = call(cfg, "GET", "/users/@me")["id"]
+    roles = call(cfg, "GET", f"/guilds/{guild['id']}/members/{me}").get("roles") or []
+    rules = channel.get("permission_overwrites") or []
+    for who in ([guild["id"]], roles, [me]):
+        mine = [rule for rule in rules if rule["id"] in who]
+        for rule in mine:
+            have &= ~int(rule.get("deny") or 0)
+        for rule in mine:
+            have |= int(rule.get("allow") or 0)
     missing = [name for name, bit in PERMISSIONS.items() if not have & bit]
     return ["the bot lacks the permissions: " + ", ".join(missing)] if missing else []
 
