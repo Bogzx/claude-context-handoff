@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""orch MCP server (stdio): turn-end reports and questions for the owner, from herdr agents.
+"""orch MCP server (stdio): turn-end reports from herdr agents.
 
 Registered at user scope by install.sh (`claude mcp add --scope user orch -- python3
 ~/.claude/hooks/orch_mcp.py`). The agent's pane comes from HERDR_PANE_ID; outside herdr the
-server offers no tools. Tools:
-  report     the agent's state at the end of a working turn, stored in
-             ~/.claude/handoffs/agents/<pane>.json ("report") and events.jsonl (kind report)
-  ask_owner  `orch ask` with options: logged, pushed to the owner, answered by `orch answer`
+server offers no tools. One tool:
+  report  the agent's state at the end of a working turn, stored in
+          ~/.claude/handoffs/agents/<pane>.json ("report") and events.jsonl (kind report)
+Questions for the owner go through `orch ask`.
 Newline-delimited JSON-RPC 2.0, stdlib only, Python 3.8 compatible (Ubuntu 20.04).
 """
 import json
@@ -28,61 +28,25 @@ def obj(properties, required=()):
             "additionalProperties": False}
 
 
-ORCH_FIELDS = ("state", "progress", "waiting_on", "next", "roadmap", "risks", "milestones",
-               "suggestions")
+ORCH_FIELDS = ("state", "waiting_on")
 REPORT = obj({
     "role": {"enum": ["orchestrator", "worker"]},
     "summary": {"type": "string", "description": "one line"},
     "state": {"enum": ["working", "waiting_on_workers", "waiting_on_owner", "done"]},
-    "progress": obj({"done": INT, "total": INT, "label": STR}, ["done", "total"]),
     "waiting_on": {"type": "array", "items": obj({"who": STR, "what": STR, "eta": STR},
                                                  ["who", "what"])},
-    "next": STRS,
-    "roadmap": {"type": "array", "items": obj({
-        "id": STR, "title": STR, "owner": STR, "eta": STR,
-        "why": {"type": "string", "description": "one line, for a blocked item"},
-        "status": {"enum": ["done", "doing", "next", "later", "blocked"]}}, ["title", "status"])},
-    "risks": STRS,
-    "suggestions": {"type": "array", "items": STR,
-                    "description": "short messages the owner might send you next"},
-    "milestones": {"type": "array", "items": obj({
-        "kind": {"enum": ["pr_merged", "deploy", "release", "other"]}, "ref": STR, "url": STR},
-        ["kind", "ref"])},
     "status": {"enum": ["done", "partial", "blocked"]},
     "tests": {"type": "array", "items": obj({"cmd": STR, "passed": INT, "failed": INT}, ["cmd"])},
     "changed_files": STRS,
     "needs_live_test": STRS,
     "issues_for_others": STRS,
 }, ["summary"])
-ASK = obj({
-    "question": STR,
-    "options": {"type": "array", "items": obj({"label": STR, "danger": {"enum": list(orch.DANGER)}},
-                                              ["label"])},
-    "default": {"type": "string", "description": "the option this goes to with no reply by `by`; "
-                                                 "not one with a danger"},
-    "by": {"type": "string", "description": "when: HH:MM, 'YYYY-MM-DD HH:MM' or +30m"},
-    "evidence": {"type": "array", "items": obj({
-        "kind": {"enum": list(orch.EVIDENCE)}, "label": STR,
-        "pane": {"type": "string", "description": "the agent whose report backs it"},
-        "tab": {"enum": list(orch.EVIDENCE_TABS)},
-        "ok": {"type": "boolean", "description": "true for passing tests"}}, ["kind", "label"]),
-        "description": "what backs the question: chips on its card"},
-    "rule": {"type": "string", "description": "the owner rule it touches: a decision id like D27"},
-}, ["question"])
 TOOLS = [
     {"name": "report",
      "description": ("End-of-turn status; call once at the end of each working "
-                     "turn. Orchestrator: summary, state, progress, waiting_on, next, roadmap (the "
-                     "plan: left out it stays as it is, [] clears it), risks, milestones, "
-                     "suggestions. Worker: summary, status, tests, changed_files, "
-                     "needs_live_test, issues_for_others."),
+                     "turn. Orchestrator: summary, state, waiting_on. Worker: summary, status, "
+                     "tests, changed_files, needs_live_test, issues_for_others."),
      "inputSchema": REPORT},
-    {"name": "ask_owner",
-     "description": ("Ask the owner a question, with options shown as buttons (danger: what "
-                     "picking it does). Returns the question id; the answer arrives later as a "
-                     "prompt. Keep working on everything else meanwhile. If you go ahead anyway "
-                     "without a reply, say with what: default and by."),
-     "inputSchema": ASK},
 ]
 
 
@@ -120,15 +84,7 @@ def report(args, pane):
     return "Report recorded."
 
 
-def ask_owner(args, pane):
-    qid = orch.ask(pane, args["question"], args.get("options") or [],
-                   default=args.get("default"), by=args.get("by"),
-                   evidence=args.get("evidence") or [], rule=args.get("rule"))
-    return (f"Sent to the owner as {qid}. Keep everything else going; the answer comes back as a "
-            "prompt.")
-
-
-HANDLERS = {"report": (REPORT, report), "ask_owner": (ASK, ask_owner)}
+HANDLERS = {"report": (REPORT, report)}
 
 
 def call(params, pane):

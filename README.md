@@ -179,15 +179,13 @@ the whole fleet overnight (11.8 h), and "today's work is done" with three worker
 | `orch run start --until 09:00 --goal "..." --workers w17:pB7=builder,...` | Registers the run of the orchestrator in this pane (`--until` takes `HH:MM`, `YYYY-MM-DD HH:MM` or `+4h`). `run set`, `run stop` and `run show` change, end or show it. |
 | `orch wait` | The orchestrator's one background watcher. It returns when a worker's turn ended with nothing left running, a worker is blocked at a dialog, a pane lost its agent (3 min), a worker has waited 90 min on its own job, a `--check '<cmd>'` exits 0, or after the 30 min heartbeat. It prints one line per worker. An event is reported once: the next wait doesn't repeat it (`--reset` does). |
 | `orch park <pane> --reason "..." [--until HH:MM]` | Standby with a reason. It ends at the worker's next turn end or at `--until`. `orch unpark` ends it. |
-| `orch ask "<question>" [--option "Deploy" --danger deploy --option "Not yet"]` | Logs a question for the owner in the run and alerts the owner, with an id and the options. `--danger` (`none`, `deploy`, `prod`, `destructive`) applies to the option before it. `--kind plan` marks a new orchestrator's plan question (see orch new); it replaces the pane's open plan question. `--default "<option>" --by <time>` says what you go ahead with: see below. `--evidence '<json>'` (repeatable) says what backs the question: `{"kind": "pr", "label": "#12 checks 14/14", "pane": "w1:p2", "tab": "diff", "ok": true}`, with `kind` `pr`, `branch`, `files` or `tests`, `tab` `report` or `diff`, and only `kind` and `label` required. `--rule D27` names the owner rule it touches. |
-| `orch answer <id> "<text>"` | Records the owner's answer and prompts the agent that asked. An answered question can't be answered again. |
-| `orch status [--json]`, `orch last <pane>` | The fleet, and a worker's last message and background tasks. `--json` also has the open questions, each agent's latest report and account, and pending account switches. |
-| `orch decisions [--pane P] [--json]` | The pane's newest decision log, parsed: id, time, who (user or agent), the user's quote, what, why (only from an explicit "Why:" or "because"; everything else stays in what), and `superseded_by` when a later entry says "replaces D7", "instead of D7" or "supersedes D7". In log order. |
+| `orch ask "<question>" [--option "Deploy" --danger deploy --option "Not yet"]` | Logs a question for the owner in the run and alerts the owner, with an id and the options. `--danger` (`none`, `deploy`, `prod`, `destructive`) applies to the option before it. `--default "<option>" --by <time>` says what you go ahead with: see below. `--evidence '<json>'` (repeatable) says what backs the question: `{"kind": "pr", "label": "#12 checks 14/14", "pane": "w1:p2", "tab": "diff", "ok": true}`, with `kind` `pr`, `branch`, `files` or `tests`, `tab` `report` or `diff`, and only `kind` and `label` required. `--rule D27` names the owner rule it touches. |
+| `orch answer <id> "<text>"` | Records the owner's answer and prompts the agent that asked. Run in the pane that asked, it only records: an agent closes a question this way when the owner answers in its chat. An answered question can't be answered again. |
+| `orch status [--json]`, `orch last <pane>` | The fleet with the run's open questions, and a worker's last message and background tasks. `--json` also has each agent's latest report and account, and pending account switches. |
 | `orch account [<pane> <N>] [--now \| --when-idle \| --at-handoff]`, `orch account --default N`, `orch account --name N NAME` | Which Claude account (`claude-acc N`) an agent runs on, and moving it to another one (see Accounts). |
 | `orch usage [--json] [--hours 24]`, `orch usage capture` | Account limits and tokens per agent (see Usage). |
 | `orch review --intent FILE [--base REF] [--head REF] [--by agy\|codex] [--out FILE]` | A read-only review by another provider's model (see Outside review). |
 | `orch watchdog [--dry-run]` | One watchdog pass. A systemd user timer runs it every 5 minutes. |
-| `orch new --cwd DIR --goal "..." --until +8h [--model M] [--effort E] [--account N\|auto] [--plan-first] [--rules "..."] [--id ID] [--dry-run]` | Starts a new orchestrator on this machine (see New orchestrator). |
 
 Inside herdr, the Stop hook writes `~/.claude/handoffs/agents/<pane>.json` at every turn end, with the session, the
 background tasks still running and the last message. SessionStart writes it too. This is how `orch` tells a finished
@@ -209,8 +207,8 @@ minutes or has been at a dialog for 10. When the run's end time passes, it marks
 A question asked with `--default "<option>" --by <time>` says what the agent goes ahead with. The owner can answer
 until then. With no answer, the watchdog's next pass closes the question with that option, marks it `by_default` and
 prompts the asker with the answer marked "(default, no reply by HH:MM)". An asker that is gone or at a dialog gets it
-at a later pass. The default has to be one of the question's options with no `--danger`, and a plan has none: silence
-never approves a deploy or a plan. A default needs a run.
+at a later pass. The default has to be one of the question's options with no `--danger`: silence never
+approves a deploy. A default needs a run.
 
 ### Alerts
 
@@ -225,15 +223,14 @@ plus the fields of its kind:
 | `nudge` | the watchdog prompts an idle orchestrator | orchestrator | | |
 | `orch-not-acting` | the same problem after several nudges, or the nudge could not be sent | orchestrator | | yes |
 | `orch-stopped` | the watchdog finds the orchestrator at its usage limit, in the agents view or at the trust question: once per stop, and it isn't nudged while stopped. A stop ends when the orchestrator has been seen going on for 5 minutes, or when what stopped it changes. For the trust question this replaces `orch-blocked` | orchestrator | `state` (`limit`, `agents_view`, `trust`) | yes |
-| `ask` | `orch ask` or the MCP `ask_owner` | the agent that asks | `id`, `question`, `options` (`label`, `danger`), `question_kind` (`plan` or null), `default`, `default_at`, `evidence`, `rule` | yes |
+| `ask` | `orch ask` | the agent that asks | `id`, `question`, `options` (`label`, `danger`), `default`, `default_at`, `evidence`, `rule` | yes |
 | `answer` | `orch answer`, or the watchdog taking a question's default | the agent that asked | `id`, `by_default` | |
 | `report` | the MCP `report` tool | the agent | `report` | |
 | `account` | a switch is queued, asked, resumed or done, or the default changes | the agent; null for the default | `account`; `when` (`handoff`, `idle`, `now`); `how` (`handoff`, `resume`) when a switch starts; `reason` (`spill`, `limit`) when the spill rule queued it; `session` after a resume | |
 | `account-failed`, `respawn-failed` | a switch or takeover failed | the agent | | yes |
 | `respawn` | a takeover started its fresh agent | the agent | | |
-| `respawn-dialog` | a takeover's or `orch new`'s new agent waits at a dialog | the agent | `action` for `orch new` | yes |
+| `respawn-dialog` | a takeover's new agent waits at a dialog | the agent | | yes |
 | `spill` | the spill rule is set, turned off, fires or clears | null | when it fires: `window`, `used`, `since` | when it fires |
-| `start` | a step of `orch new` is doing, ok or failed | the new orchestrator, once its tab exists | `action` (the start's id), `step`, `status`, `error`; the `pane` step also `folder`, `goal` | when it fails |
 | `test` | `orch notify` | null | | yes |
 
 The alerts for the owner also raise a herdr notification and run the notify command, if there is one:
@@ -244,26 +241,17 @@ The alerts for the owner also raise a herdr notification and run the notify comm
 ### Turn-end reports (MCP)
 
 `hooks/orch_mcp.py` is a small MCP server (stdio, standard library only) that `install.sh` registers at user scope
-as `orch`. It takes the agent's pane from `HERDR_PANE_ID` and offers no tools outside herdr. Its two tools:
+as `orch`. It takes the agent's pane from `HERDR_PANE_ID` and offers no tools outside herdr. Its one tool, `report`,
+takes the agent's state at the end of a working turn. It goes into `report` in `~/.claude/handoffs/agents/<pane>.json` (the Stop hook keeps it there when it rewrites the file) and into
+events.jsonl as kind `report`. `summary` (one line) is required; everything else is optional:
 
-- `report`: the agent's state at the end of a working turn. It goes into `report` in
-  `~/.claude/handoffs/agents/<pane>.json` (the Stop hook keeps it there when it rewrites the file) and into
-  events.jsonl as kind `report`. `summary` (one line) is required; everything else is optional:
+| Role | Fields |
+| --- | --- |
+| orchestrator | `state` (`working`, `waiting_on_workers`, `waiting_on_owner`, `done`), `waiting_on` [{`who`, `what`, `eta`}] |
+| worker | `status` (`done`, `partial`, `blocked`), `tests` [{`cmd`, `passed`, `failed`}], `changed_files`, `needs_live_test`, `issues_for_others` [text] |
 
-  | Role | Fields |
-  | --- | --- |
-  | orchestrator | `state` (`working`, `waiting_on_workers`, `waiting_on_owner`, `done`), `progress` {`done`, `total`, `label`}, `waiting_on` [{`who`, `what`, `eta`}], `next` [text], `roadmap` [{`id`, `title`, `status` (`done`, `doing`, `next`, `later`, `blocked`), `owner`, `eta`, `why`}], `risks` [text], `milestones` [{`kind` (`pr_merged`, `deploy`, `release`, `other`), `ref`, `url`}], `suggestions` [text: messages the owner might send next] |
-  | worker | `status` (`done`, `partial`, `blocked`), `tests` [{`cmd`, `passed`, `failed`}], `changed_files`, `needs_live_test`, `issues_for_others` [text] |
-
-  The plan outlives the turn. A report without `roadmap` keeps the last one, with `roadmap_time` (when it was written)
-  and its `source`; `roadmap: []` clears it. A plan written before the current run started isn't kept. Every other
-  field belongs to its own report.
-
-  `role` is taken from the pane's run (orchestrator or worker) unless the call sets it. A report that doesn't fit the
-  schema is refused with the reason, so the agent can fix it.
-- `ask_owner`: `question` and `options` [{`label`, `danger`}], the same as `orch ask` with options, and `default`,
-  `by`, `evidence` and `rule`, the same as those flags. It returns the question id; the answer comes back as a prompt once
-  `orch answer` runs.
+`role` is taken from the pane's run (orchestrator or worker) unless the call sets it. A report that doesn't fit the
+schema is refused with the reason, so the agent can fix it. Questions for the owner go through `orch ask`.
 
 The Stop hook asks for the report. When an agent is the orchestrator or a worker of an active run, its turn used
 tools, and that turn didn't call `mcp__orch__report`, the hook blocks the turn's end once with a one-line reason.
@@ -274,8 +262,8 @@ twice in a row.
 
 For the orchestrator's CLAUDE.md:
 
-> End each working turn with the orch `report` tool: a one-line summary, then your state, progress, who you are
-> waiting on, next steps and roadmap. Ask the owner with `ask_owner` (or `orch ask --option ...`) and keep working.
+> End each working turn with the orch `report` tool: a one-line summary, your state and who you are waiting on.
+> Ask the owner with `orch ask --option ...` and keep working.
 
 ### Accounts
 
@@ -363,37 +351,6 @@ shares only count this machine. Transcripts are read incrementally (`usage-cache
 buckets for 8 days, and older files are skipped). On one machine, with 4.4 GB of transcripts, the first pass took 7 s and
 the next one under a second.
 
-### New orchestrator (orch new)
-
-`orch new --cwd DIR --goal TEXT --until T` starts an orchestrator in a new herdr tab in `DIR` and prints its pane
-first. Each step is `doing`, `ok` or `failed`:
-
-1. `pane`: with `--worktree`, `git worktree add <DIR>-<name> -b orch/<name>` first. Without `--name` the name is
-   the goal's first three words in lowercase, joined by `-`, at most 24 characters (`add-csv-export`). If that
-   folder or branch exists already, `-2`, `-3`, ... is added. A given name whose folder or branch exists is refused
-   before any step. Then a herdr tab in the folder
-   (its root pane is the orchestrator's), a new decision log for that pane that starts with the goal (D1) and each
-   `--rules` text (D2, ...) as the owner's entries, and a brief at `~/.claude/orch/new/<id>/brief.md` with the goal,
-   the rules, the run and the worker limits (`--worker-model`, `--max-workers`).
-2. `claude`: `claude-acc N` in the pane (`--account auto`, the default, is the account for new agents: the spill
-   target while the rule is active, else the default), with a session id chosen up front, `--model`, `--effort` and
-   `HANDOFF_LINEAGE` pointing at the new log. `--name` names the herdr agent.
-3. `trust`, only when the new agent stops at a dialog (Claude Code's folder trust question on that account): it
-   waits up to 15 minutes for an answer in the pane, as a takeover does, and alerts with
-   `respawn-dialog`. The screen counts as well as herdr's status, which can read idle at the question: nothing is
-   typed into a pane that shows a dialog.
-4. `run`: the run is registered (goal, `--until`, cwd, no workers) with the start's settings in `run.settings`.
-5. `brief`, or `read` with `--plan-first`: the agent is prompted to read the brief, with the same Enter-and-resend
-   check as a takeover prompt. With `--plan-first` the brief asks for a roadmap in a `report` and
-   `orch ask --kind plan` with the options "Approve and start workers" and "Cancel the run", before any other work.
-   That question makes `read` ok and `plan` doing; the owner's answer (`orch answer`) makes `plan` ok.
-   While the plan question is open the watchdog doesn't nudge the run. A revised plan asked again replaces the open
-   question.
-
-Each step is a `start` event, and the start's state is kept in `~/.claude/orch/new/<id>/new.json`. The same `--id`
-again starts nothing and prints that state. `--dry-run` prints every step, the brief and the command, and changes
-nothing.
-
 ## Outside herdr
 
 There is no takeover. The user is told the handoff is ready. On `/clear` or after a compaction, SessionStart injects
@@ -454,8 +411,6 @@ run under `conhost --headless`, so no window flashes. To remove them: `Unregiste
 
 Not the same as on Linux:
 
-- `--dangerously-skip-permissions`: there is no `claude-acc` to add it, so `orch new` starts an orchestrator with
-  permission prompts unless you run it another way. A takeover and an account switch keep the flags the agent had.
 - `orch usage` and the limit check read `~/.claude/projects` only, so they miss transcripts of a profile in
   `~/.claude-accounts`, which keeps its own `projects` folder. Linux links them.
 - The usage capture is a line in your statusline command (see Usage), with `python` for `python3`. The installer leaves
@@ -495,7 +450,6 @@ All under `~/.claude/handoffs/`:
   relaunch flags) and its latest `report`.
 - `runs/<orchestrator pane>.json`: an `orch` run (end time, goal, workers, parked workers, questions with their ids,
   options and answers), and `runs/<pane>.seen.json`, the events its waits already reported.
-- `~/.claude/orch/new/<id>/`: one `orch new`: `new.json` (its request and steps) and `brief.md`.
 - `accounts.json`: pending account switches, the default account, the spill rule and the account names.
 - `usage.json` (latest limits per account, and each session's account), `usage-history.jsonl`, `usage-cache.json`.
 - `events.jsonl`: takeovers, failures, nudges, alerts and run changes. `watchdog.json`: the watchdog's memory.
@@ -524,7 +478,7 @@ the log and then `gen-01.md`, and found the `## Generation 2` line the hook had 
 
 Verified on Windows 11 on 2026-11-06 in a throwaway herdr tab with PowerShell: a Haiku agent was replaced with the same
 flags, model and effort and read its handoff, the hook found its `orch` MCP server, its `report` reached the status file,
-and the watchdog task ran. Not tried live: a second account, and `orch new` beyond `--dry-run`.
+and the watchdog task ran. Not tried live: a second account.
 
 ## Known gaps
 

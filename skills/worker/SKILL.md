@@ -11,7 +11,7 @@ The orchestrator speaks for the user within its brief. The user's own rules (CLA
   change, say so in the report.
 - Others work in the same tree. Never `git stash`, `checkout --`, `restore`, `reset` or `clean`, never switch branches,
   never format or lint-fix the whole repo. Commit or push only if the brief says so.
-- Don't start or manage agents. Don't ask the user (`orch ask`, `ask_owner`): questions go to the orchestrator as your last
+- Don't start or manage agents. Don't ask the user (`orch ask`): questions go to the orchestrator as your last
   message. If something is unclear and a wrong guess would cost work, stop and ask.
 - Tests written by the spec agent are the target. Don't edit, skip, weaken or special-case them. If one is wrong, say
   which and why, and stop on that point.

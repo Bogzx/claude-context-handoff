@@ -16,11 +16,9 @@ at every turn end (background tasks still running, last message). From those two
                   outside any Claude session:
                   prompts an idle orchestrator whose workers sit idle, and alerts the owner
                   when it is gone, blocked or not acting.
-  orch decisions  the pane's current decision log, parsed (who, what, why, superseded).
   orch account    which Claude account (claude-acc N) an agent runs on, and switching it: now,
                   when it is next idle (the watchdog does it) or at its next handoff.
   orch usage      account windows from the statusline and tokens per agent (orch_usage.py).
-  orch new        a new orchestrator in a new herdr tab: brief, decision log, run (orch_new.py).
   orch review     a read-only review of a branch by another provider's model (orch_review.py).
 
 Agents report at turn end through the orch MCP server (orch_mcp.py), into
@@ -74,7 +72,6 @@ STOPPED = {"limit": "stopped at its usage limit",
            "agents_view": "its pane shows Claude's agents view: typing there starts a new session",
            "trust": "its pane is at Claude's folder-trust question: Enter there quits Claude"}
 PROC = Path("/proc")
-STARTS = Path.home() / ".claude" / "orch" / "new"  # orch new: <id>/new.json and <id>/brief.md
 SMALL_CONTEXT = 60_000  # a switching agent with less context is resumed, not handed off
 HANDOFF_WAIT = 30 * 60  # a switch handoff not written by then: resume the agent instead
 SWITCH_BUDGET = 200  # seconds of resumes per watchdog pass (its unit times out at 300)
@@ -571,15 +568,13 @@ def cmd_park(args):
     return 0
 
 
-def default_answer(run, options, kind, default, by):
+def default_answer(run, options, default, by):
     """(default, default_at) of a question: what it goes to with no reply by `by`, or (None,
-    None) without one. Silence never picks a dangerous option or approves a plan."""
+    None) without one. Silence never picks a dangerous option."""
     if default is None and by is None:
         return None, None
     if not default or not by:
         die("--default and --by go together")
-    if kind == "plan":
-        die("a plan waits for the owner's OK: it has no --default")
     if not run:
         die("a question outside a run has no --default: the watchdog carries it out from the run")
     option = next((o for o in options if o["label"] == default), None)
@@ -613,27 +608,22 @@ def check_evidence(evidence, rule):
         die(f"rule {rule!r} isn't a decision id like D27")
 
 
-def ask(pane, text, options=(), kind=None, default=None, by=None, evidence=(), rule=None):
+def ask(pane, text, options=(), default=None, by=None, evidence=(), rule=None):
     """Log a question for the owner in the pane's run and events.jsonl and push it; returns its
-    id. options: [{"label", "danger"}], the answers the owner can pick. kind
-    "plan": the plan of a new orchestrator (`orch new --plan-first`), drawn from its report.
+    id. options: [{"label", "danger"}], the answers the owner can pick.
     default, by: the option it goes to with no reply by that time (default_answers). evidence,
     rule: what backs it and the owner rule it touches, shown on the card (check_evidence)."""
     options = [{"label": o["label"], "danger": o.get("danger") or "none"} for o in options]
     evidence = list(evidence)
     check_evidence(evidence, rule)
     run, _ = run_of(pane)
-    default, default_at = default_answer(run, options, kind, default, by)
+    default, default_at = default_answer(run, options, default, by)
     qid = "q" + os.urandom(4).hex()
     if run:
-        for q in run.setdefault("questions", []):  # a revised plan replaces the open one
-            if kind == "plan" and q.get("kind") == "plan" and q.get("pane") == pane \
-                    and not q.get("answered"):
-                q.update(answer=f"(replaced by {qid})", answered=now())
-        run["questions"].append(
+        run.setdefault("questions", []).append(
             {"id": qid, "time": now(), "pane": pane, "text": text, "options": options,
-             "kind": kind, "answer": None, "answered": None, "default": default,
-             "default_at": default_at, "evidence": evidence, "rule": rule})
+             "answer": None, "answered": None, "default": default, "default_at": default_at,
+             "evidence": evidence, "rule": rule})
         save(run_path(run["orchestrator"]), run)
     body = text
     if options:
@@ -642,12 +632,8 @@ def ask(pane, text, options=(), kind=None, default=None, by=None, evidence=(), r
     if default:
         body += f"\nGoes to {default!r} at {clock(default_at)} unless you answer"
     emit("ask", f"Question from {pane} on {machine_name()}", body, pane, push=True, id=qid,
-         question=text, options=options, question_kind=kind, default=default,
-         default_at=default_at, evidence=evidence, rule=rule)
-    start = start_of(pane) if kind == "plan" else {}
-    if start.get("plan_first"):
-        start_step(start, "read", "ok")
-        start_step(start, "plan", "doing", f"waiting for the owner's OK ({qid})")
+         question=text, options=options, default=default, default_at=default_at,
+         evidence=evidence, rule=rule)
     return qid
 
 
@@ -670,8 +656,8 @@ def cmd_ask(args):
         evidence = [json.loads(e) for e in args.evidence or []]
     except ValueError as e:
         die(f"--evidence takes JSON: {e}")
-    qid = ask(orchestrator(args), args.text, args.options or [], args.kind, args.default, args.by,
-              evidence, args.rule)
+    qid = ask(orchestrator(args), args.text, args.options or [], args.default, args.by, evidence,
+              args.rule)
     print(f"sent to the owner as {qid}; keep the rest of the fleet working while you wait for the "
           "answer")
     return 0
@@ -699,7 +685,7 @@ def find_question(qid):
                 if e.get("kind") == "ask":
                     found = {"id": qid, "time": e.get("time"), "pane": e.get("pane"),
                              "text": e.get("question") or e.get("body"),
-                             "options": e.get("options") or [], "kind": e.get("question_kind"),
+                             "options": e.get("options") or [],
                              "evidence": e.get("evidence") or [], "rule": e.get("rule"),
                              "answer": None, "answered": None}
                 elif e.get("kind") == "answer" and found:
@@ -709,10 +695,11 @@ def find_question(qid):
     return None, found
 
 
-def answer(qid, text, by_default=False):
+def answer(qid, text, by_default=False, here=None):
     """Record the owner's answer to question qid and prompt the agent that asked; returns its
     pane. A closed question or a failed prompt is refused and nothing is recorded. by_default:
-    nobody answered and the question went to its default."""
+    nobody answered and the question went to its default. here: the pane this runs in; the agent
+    that asked has the answer already when it records it itself, so it gets no prompt."""
     run, q = find_question(qid)
     if not q:
         die(f"no question {qid}")
@@ -723,53 +710,19 @@ def answer(qid, text, by_default=False):
     message = (f"Your question {qid} ({asked!r}) went to its default: {text} (default, no reply "
                f"by {clock(q['default_at'])})" if by_default
                else f"The owner answered your question {qid} ({asked!r}): {text}")
-    if not prompt(pane, message):
+    if pane != here and not prompt(pane, message):
         die(f"could not prompt {pane}; the answer is not recorded")
     q.update(answer=text, answered=now(), by_default=by_default)
     if run:
         save(run_path(run["orchestrator"]), run)
     emit("answer", f"Answer to {qid}", text, pane, id=qid, by_default=by_default)
-    start = start_of(pane) if q.get("kind") == "plan" else {}
-    if any(s["step"] == "plan" for s in start.get("steps") or []):
-        start_step(start, "plan", "ok", f"answered: {first_line(text, 160)}")
     return pane
 
 
-# --- starts (orch new) -----------------------------------------------------------------------
-
-def start_of(pane):
-    """The newest `orch new` start whose orchestrator is in the pane, or {}."""
-    found = {}
-    for path in STARTS.glob("*/new.json") if STARTS.is_dir() else ():
-        rec = load(path)
-        if rec.get("pane") == pane and (rec.get("time") or 0) >= (found.get("time") or 0):
-            found = rec
-    return found
-
-
-def start_step(rec, step, status, text="", **extra):
-    """A step of a start (pane, claude, trust, run, read or brief, plan) is doing, ok or failed:
-    kept in its new.json and logged as a `start` event (a failure alerts)."""
-    at, error = now(), text if status == "failed" else None
-    entry = {"step": step, "status": status, "time": at, **({"error": error} if error else {})}
-    steps = rec.setdefault("steps", [])
-    for i, s in enumerate(steps):
-        if s["step"] == step:
-            steps[i] = entry
-            break
-    else:
-        steps.append(entry)
-    rec.update(step=step, status=status, updated=at, **({"error": error} if error else {}))
-    save(STARTS / rec["id"] / "new.json", rec)
-    folder = os.path.basename(rec.get("cwd") or "")
-    emit("start", f"Start of {folder}: {step} {status}", text, rec.get("pane"),
-         push=status == "failed", action=rec["id"], step=step, status=status, error=error,
-         **extra)
-
-
 def cmd_answer(args):
-    pane = answer(args.id, args.text)
-    print(f"answered {args.id}; prompted {pane}")
+    here = os.environ.get("HERDR_PANE_ID")
+    pane = answer(args.id, args.text, here=here)
+    print(f"answered {args.id}" + ("" if pane == here else f"; prompted {pane}"))
     return 0
 
 
@@ -794,28 +747,12 @@ def default_answers(ags, dry_run):
                 print(f"{q['id']}: {e.text}", file=sys.stderr)
 
 
-def keep_plan(report, last, since=0):
-    """`report`, with the plan of `last` (an earlier report) if it has no `roadmap` of its own:
-    the plan outlives the turn, with the time it was written and its `source`. `roadmap: []` is
-    a plan too, the empty one. Everything else in a report belongs to its turn. A plan from
-    before `since` (the run's start) isn't kept: an old plan under a new goal misleads."""
-    written = last.get("roadmap_time") or last.get("time") or 0
-    if "roadmap" in report or "roadmap" not in last or written < since:
-        return report
-    return dict(report, roadmap=last["roadmap"], roadmap_time=written or None,
-                **({"source": last["source"]} if "source" in last else {}))
-
-
 def write_report(pane, report):
-    """Store an agent's turn-end report in its status file (keeping the Stop hook's fields and
-    the last plan) and log it. The log has what the agent sent, not a copy of the plan each
-    time."""
+    """Store an agent's turn-end report in its status file (keeping the Stop hook's fields) and
+    log it."""
     path = ROOT / "agents" / f"{slug(pane)}.json"
     st = load(path) or {"pane": pane}
-    if "roadmap" in report:
-        report = dict(report, roadmap_time=report.get("time") or now())
-    st["report"] = keep_plan(report, st.get("report") or {},
-                             (run_of(pane)[0] or {}).get("created") or 0)
+    st["report"] = report
     save(path, st)
     emit("report", f"{report.get('role', 'agent').capitalize()} report: {pane}",
          report.get("summary") or "", pane, report=report)
@@ -870,6 +807,9 @@ def cmd_status(args):
         print(f"run {orch} ({state}) until {clock(run['until'], True)}"
               + (f", goal: {first_line(run.get('goal') or '', 120)}" if run.get("goal") else ""))
     print(table(views, at))
+    for q in (run or {}).get("questions") or []:
+        if not q.get("answered"):
+            print(f"open question {q['id']} ({clock(q['time'], True)}): {first_line(q['text'], 160)}")
     return 0
 
 
@@ -965,12 +905,9 @@ def cmd_wait(args):
 
 
 def nudge_reasons(run, ags, at, ws):
-    """Why the run's idle orchestrator should act now (empty when it shouldn't, as while its
-    plan waits for the owner's OK: no workers start before it)."""
+    """Why the run's idle orchestrator should act now (empty when it shouldn't)."""
     orch = run["orchestrator"]
     reasons = {}
-    if any(q.get("kind") == "plan" and not q.get("answered") for q in run.get("questions") or []):
-        return reasons
     first = ws.setdefault("first_seen", {})
     seen_now = set()
     any_free = False
@@ -1122,125 +1059,6 @@ def cmd_watchdog(args):
                  ("the same problem after " + str(IGNORED) + " nudges: " if prompted
                   else "could not prompt it: ") + "; ".join(reasons.values()), orch, push=True)
     save(state_path, state)
-    return 0
-
-
-# --- decisions ------------------------------------------------------------------------------
-
-ENTRY = re.compile(r"\s{0,3}(?:[-*]\s+)?(?:\*\*)?D(\d+)\b(?:\*\*)?[.:]?\s*(.*)", re.DOTALL)
-WHEN = re.compile(r"(~?(?:\d{4}-\d{2}-\d{2}(?:[ T]~?\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}:\d{2})"
-                  r"(?:\s*(?:[A-Z]{2,5}\b|[+-]\d{2}:?\d{2}))?)"  # "13:55 EET", "~09:05"
-                  r"(?:\s*\([^)]*\))?\s*[,;]?\s*")  # "(13:55 UTC)"
-WHO = re.compile(r"((?:[^:,.(]|\([^)]*\)){1,60}?):\s+")  # "agent: ", "user (at 22:27): "
-QUOTE = re.compile(r"\s*([\"\u201c])(.*?)[\"\u201d]\.?\s*", re.DOTALL)
-REPLACES = re.compile(r"\b(?:replaces|replacing|supersedes|superseding|instead of|overrides|"
-                      r"overriding)\s+((?:\*\*)?D\d+(?:\*\*)?(?:\s*(?:,|and|&|/)\s*(?:\*\*)?D\d+"
-                      r"(?:\*\*)?)*)", re.IGNORECASE)
-# A reason is only what an entry marks as one: "Why: ...", a sentence starting "Why", "because ..."
-WHY = re.compile(r"(?:(?:^|(?<=[.!?;]\s))why\b|\bwhy(?=:))\s*:?\s*|\bbecause\s+", re.IGNORECASE)
-SENTENCE_END = re.compile(r"[.!?](?=\s+[A-Z\"(`]|\s*$)")
-
-
-def lineage_of(pane):
-    """The pane's newest decision log (lineage folders are <pane>-<date>-<time>-<session>)."""
-    name = re.compile(re.escape(slug(pane)) + r"-\d{8}-\d{6}-[^-/]+$")
-    logs = [p for p in ROOT.glob(f"*/{slug(pane)}-*/decisions.md") if name.match(p.parent.name)]
-    return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
-
-
-def split_why(body):
-    """(what, why) of an entry's text. `why` is only an explicit reason: the rest of a "Why:" (or
-    "Why ...") sentence, or a "because" clause up to its ";" or full stop. Everything else stays
-    in `what`."""
-    m = WHY.search(body)
-    if not m:
-        return body.strip(), ""
-    because = m.group(0).lower().startswith("because")
-    rest = body[m.end():]
-    stop = SENTENCE_END.search(rest)
-    end = stop.start() if stop else len(rest)
-    if because and 0 <= rest.find(";") < end:
-        end = rest.find(";")
-    why, before, after = rest[:end].strip(), body[:m.start()].rstrip(), rest[end:]
-    if because:  # "X because Y; Z." -> "X; Z."
-        what = before.rstrip(" ,") + after
-    else:  # the "Why: ..." sentence goes whole, its full stop with it
-        what = " ".join(x for x in (before, after[1:].strip() if after[:1] in ".!?" else
-                                    after.strip()) if x)
-    return what.strip(), why
-
-
-def after_quote(body):
-    """The text after a quoted user line, without the ": " or "( ... )" that tie it to the quote."""
-    body = re.sub(r"^\s*[:\u2013\u2014-]\s*", "", body)
-    if body.startswith("("):
-        depth = 0
-        for i, ch in enumerate(body):
-            depth += {"(": 1, ")": -1}.get(ch, 0)
-            if depth == 0:
-                return (body[1:i] + body[i + 1:]).strip()
-    return body.strip()
-
-
-def parse_decisions(text):
-    """Entries of a decision log, in log order: id, time, who (user or agent), by (as written,
-    else who), quote (the user's words), what (the entry, without its reason), why (only an
-    explicit reason), superseded_by, generation, line."""
-    entries, generation, current = [], 1, None
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.startswith("#"):
-            m = re.match(r"## Generation (\d+)", line)
-            generation = int(m.group(1)) if m else generation
-            current = None  # a heading ends the entry before it
-            continue
-        m = ENTRY.match(line)
-        if m:
-            current = {"id": f"D{m.group(1)}", "generation": generation, "line": number,
-                       "text": m.group(2).strip()}
-            entries.append(current)
-        elif current and line.strip():
-            current["text"] += " " + line.strip()  # a continuation line
-    out, latest = [], {}
-    for e in entries:
-        rest = e.pop("text")
-        when = WHEN.match(rest)
-        e["time"] = when.group(1) if when else None
-        rest = rest[when.end():] if when else rest
-        who = WHO.match(rest)
-        e["by"] = who.group(1).strip() if who else ""
-        rest = rest[who.end():] if who else rest
-        lead = None if e["by"] else re.match(r"(?:the\s+)?(?:user|owner)\b", rest, re.IGNORECASE)
-        user = bool(re.search(r"\b(?:user|owner)\b", e["by"], re.IGNORECASE) if e["by"] else lead)
-        e["who"] = "user" if user else "agent"
-        e["by"] = e["by"] or (lead.group(0) if lead else "agent")
-        quote = QUOTE.match(rest) if user else None
-        e["quote"] = quote.group(2).strip() if quote else None
-        body = after_quote(rest[quote.end():]) if quote else rest
-        what, why = split_why(body)
-        e["what"], e["why"] = what or e["quote"] or "", why[:1000]
-        e["superseded_by"] = None
-        for ref in REPLACES.findall(rest):
-            for old in re.findall(r"D\d+", ref):
-                if old in latest and old != e["id"]:
-                    latest[old]["superseded_by"] = e["id"]
-        latest[e["id"]] = e
-        out.append(e)
-    return out
-
-
-def cmd_decisions(args):
-    pane = args.pane or orchestrator(args)
-    log = lineage_of(pane)
-    if not log:
-        die(f"no decision log for {pane} under {ROOT}")
-    entries = parse_decisions(log.read_text(errors="replace"))
-    if args.json:
-        print(json.dumps({"pane": pane, "log": str(log), "decisions": entries}, indent=1))
-        return 0
-    print(f"{log} ({len(entries)} decisions)")
-    for e in entries:
-        print(f"  {e['id']:<5} {e['who']:<5} {e['time'] or '':<16} {first_line(e['what'], 100)}"
-              + (f" (superseded by {e['superseded_by']})" if e["superseded_by"] else ""))
     return 0
 
 
@@ -1778,12 +1596,6 @@ def cmd_usage(args):
     return orch_usage.main(args, ROOT, now(), agents, account_list())
 
 
-def cmd_new(args):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import orch_new
-    return orch_new.main(args)
-
-
 def cmd_review(args):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import orch_review
@@ -1825,10 +1637,8 @@ def main(argv=None):
                    help="an answer the owner can pick (repeatable)")
     a.add_argument("--danger", action=OptionAction, dest="options", choices=DANGER,
                    help="what the option before it does when picked (default none)")
-    a.add_argument("--kind", choices=["plan"],
-                   help="plan: a new orchestrator's plan (orch new --plan-first), for approval")
     a.add_argument("--default", help="the option this goes to with no reply by --by; not a "
-                                     "dangerous option, not for a plan")
+                                     "dangerous option")
     a.add_argument("--by", help="when: HH:MM, 'YYYY-MM-DD HH:MM' or +30m")
     a.add_argument("--evidence", action="append", metavar="JSON",
                    help="what backs the question, a chip on its card (repeatable): "
@@ -1838,7 +1648,8 @@ def main(argv=None):
     a.add_argument("--rule", help="the owner rule it touches: a decision id like D27")
     a.set_defaults(func=cmd_ask)
 
-    ans = sub.add_parser("answer", help="record the owner's answer and prompt the asker")
+    ans = sub.add_parser("answer", help="record the owner's answer and prompt the asker (not when the "
+                                       "asker records it itself)")
     ans.add_argument("id")
     ans.add_argument("text")
     ans.set_defaults(func=cmd_answer)
@@ -1869,11 +1680,6 @@ def main(argv=None):
     d.add_argument("--dry-run", action="store_true")
     d.set_defaults(func=cmd_watchdog)
 
-    dec = sub.add_parser("decisions", help="the pane's current decision log, parsed")
-    dec.add_argument("--pane", help="default: this pane (or --orch)")
-    dec.add_argument("--json", action="store_true")
-    dec.set_defaults(func=cmd_decisions)
-
     acct = sub.add_parser("account", help="show accounts, or move an agent to another one")
     acct.add_argument("pane", nargs="?")
     acct.add_argument("account", nargs="?", help="N as in claude-acc N")
@@ -1898,29 +1704,6 @@ def main(argv=None):
                            "\"Acct N\"; \"\" resets it)")
     acct.add_argument("--json", action="store_true")
     acct.set_defaults(func=cmd_account)
-
-    nw = sub.add_parser("new", help="start a new orchestrator in a new herdr tab here")
-    nw.add_argument("--cwd", required=True, help="the folder it works in (or branches from)")
-    nw.add_argument("--goal", required=True, help="what the run is for, in the owner's words")
-    nw.add_argument("--until", required=True, help="HH:MM, 'YYYY-MM-DD HH:MM' or +8h")
-    nw.add_argument("--model", help="claude --model (default: Claude Code's)")
-    nw.add_argument("--effort", help="claude --effort")
-    nw.add_argument("--account", default="auto",
-                    help="N as in claude-acc N, or auto (default): the account for new agents")
-    nw.add_argument("--plan-first", action="store_true",
-                    help="propose a roadmap and wait for the owner's Approve before working")
-    nw.add_argument("--rules", action="append", metavar="TEXT",
-                    help="an owner rule, written at the top of its decision log (repeatable)")
-    nw.add_argument("--name", help="the herdr agent's name (and the worktree's)")
-    nw.add_argument("--worktree", action="store_true",
-                    help="work in a new git worktree <cwd>-<name> on branch orch/<name>; "
-                         "with no --name, named after the goal's first three words")
-    nw.add_argument("--worker-model", help="the model its workers start on (in its brief)")
-    nw.add_argument("--max-workers", type=int, help="how many workers at a time (in its brief)")
-    nw.add_argument("--id", help="the request's id: the same id again starts nothing")
-    nw.add_argument("--dry-run", action="store_true", help="print the steps, change nothing")
-    nw.add_argument("--json", action="store_true")
-    nw.set_defaults(func=cmd_new)
 
     u = sub.add_parser("usage", help="account windows and tokens per agent")
     u.add_argument("action", nargs="?", choices=["capture"],
@@ -1956,7 +1739,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # orch_new and orch_review import orch: they get this module, not a second copy, whose Refused
+    # orch_review imports orch: it gets this module, not a second copy, whose Refused
     # main() wouldn't recognise, so its reason was never printed.
     sys.modules["orch"] = sys.modules["__main__"]
     sys.exit(main())

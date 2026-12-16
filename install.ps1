@@ -63,4 +63,4 @@ if (Get-ScheduledTask orch-serve -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask orch-serve
     Unregister-ScheduledTask orch-serve -Confirm:$false
 }
-Remove-Item (Join-Path $hooks 'orch_serve.py'), (Join-Path $hooks 'orch_push.py') -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $hooks 'orch_serve.py'), (Join-Path $hooks 'orch_push.py'), (Join-Path $hooks 'orch_new.py') -ErrorAction SilentlyContinue
