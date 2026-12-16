@@ -3,13 +3,16 @@
 ## Problem
 
 Since the phone app went, an alert for the owner is only a popup on the machine's desktop. The owner wants to see it on
-the phone and "answer quickly from discord also".
+the phone and "answer quickly from discord also", "ask questions on the bot about the running orchestrators", and see "to
+which orchestrator the command will go when I have multiple going at the same time".
 
 ## Behaviour
 
-A bot sends the owner a direct message. Replying to a question's message answers it. It is on when `ORCH_DISCORD_TOKEN`
-and `ORCH_DISCORD_USER` are in `~/.config/orch/.env`, and does nothing without them. A notify command that is set
-(`$ORCH_NOTIFY_CMD` or `~/.claude/handoffs/notify`) still runs too.
+Every orchestrator run has its own thread in one channel of the owner's private server, named after the project, the machine
+and the goal: "AlphaProve / dev1 / release 6". Its questions and problems appear there, and what the owner writes there
+goes to that orchestrator and no other. In the channel itself, `status` shows every run. It is on when
+`ORCH_DISCORD_TOKEN`, `ORCH_DISCORD_USER` and `ORCH_DISCORD_CHANNEL` are in `~/.config/orch/.env`, and does nothing without
+them. A notify command that is set (`$ORCH_NOTIFY_CMD` or `~/.claude/handoffs/notify`) still runs too.
 
 ## Acceptance criteria
 
@@ -21,40 +24,59 @@ Sending
   `run-ended`, `spill` and a failure the watchdog will retry.
 - AC3. Discord being down, slow or refusing never fails or blocks the command that alerts: 10 seconds at most, and the
   error goes to `events.jsonl` as `discord-failed`, without the token.
-- AC4. No message can ping anyone or everyone, whatever its text holds.
+- AC4. An alert pings the owner and nobody else, whatever its text holds.
+- AC5. The first message of a run opens its thread. A takeover keeps it, a new run gets a new one, and it is archived when
+  the run ends. An alert from outside a run goes to the channel, with machine and pane.
 
 Answering
-- AC5. Only a Discord reply to a question's message counts, and only from the owner's user id. Everything else is ignored.
-- AC6. A number picks that option and records its label. Any other text is recorded as written.
-- AC7. An option with a danger is picked only by its full label (case and outer spaces don't matter). Its number gets the
+- AC6. Only messages from the owner's user id count. Everything else is ignored.
+- AC7. A Discord reply to a question's message answers that question. A number picks that option and records its label, any
+  other text is recorded as written. A bare number in the thread answers the question if exactly one is open there, else
+  the bot says which are open.
+- AC8. An option with a danger is picked only by its full label (case and outer spaces don't matter). Its number gets the
   reply "type <label> in full", and the question stays open.
-- AC8. Free text on a question that has a dangerous option reaches the agent marked as no approval of that option.
-- AC9. A recorded answer gets a check mark on the owner's message. A question closed meanwhile gets a reply that says so.
-- AC10. If the asking agent can't be prompted now (a dialog, the agents view), the answer is tried again at the next
-  looks, and the owner is told once that it waits.
-- AC11. Each reply is handled once, also after a crash or a restart.
-- AC12. Two machines share the bot and the owner: each handles only replies to its own messages.
-- AC13. `orch discord poll` makes no request when this machine has no open question it sent. A timer runs it every 30
-  seconds, one at a time.
+- AC9. Free text on a question that has a dangerous option reaches the agent marked as no approval of that option.
+- AC10. A recorded answer gets a check mark. A question closed meanwhile gets a reply that says so.
+- AC11. If the agent can't be prompted now (a dialog, the agents view), the message is tried again at the next looks, and
+  the owner is told once that it waits.
+- AC12. Each message is handled once, also after a crash or a restart.
+
+Asking about the orchestrators
+- AC13. `status` in the channel: each machine answers with its active runs: name, state, time left, workers by state, open
+  questions and the last report's summary. `status` in a thread: that run, with a line per worker. Both come from orch's own
+  files: no agent is interrupted and no tokens are spent.
+- AC14. Any other text in a thread goes to that orchestrator, marked as the owner's message through Discord: answer it, then
+  carry on; it approves no deploy, production write or deletion. The message gets an eyes mark when it is delivered.
+- AC15. The orchestrator's last message of the turn that handled it comes back in the thread, at most 1,800 characters. If
+  that turn hasn't ended after 15 minutes, the thread says that it is still working, once.
+- AC16. Any other text in the channel goes to no agent. The bot says to write in a thread.
+- AC17. A message in the thread of a run that ended goes to no agent, and the bot says that the run is over.
+
+Machines
+- AC18. Each machine reads the channel and the threads of its own runs only, so no message is handled twice.
+- AC19. `orch discord poll` makes no request while this machine has no active run and no open question. A timer runs it
+  every 30 seconds, one at a time.
 
 ## Not included
 
-Buttons, slash commands, starting or steering agents from Discord, sending an agent's output, more than one owner.
+Buttons, slash commands, starting or stopping runs, writing to a worker directly, more than one owner.
 
 ## Design
 
 - `hooks/orch_discord.py`, standard library only: `send(event)` and `poll()`, over Discord's REST API. Buttons would need
-  a connection that is always open. A bot can read the text of direct messages without a privileged intent.
+  a connection that is always open. Reading the text of messages in a server needs the bot's Message Content intent.
 - Both `emit` functions start the send as a separate process, so AC3 holds by construction.
-- `~/.claude/handoffs/discord.json`: the DM channel, the messages sent for open questions, and the last reply seen.
+- `~/.claude/handoffs/discord.json`: the thread of each run, the messages sent for open questions, the messages
+  waiting for an agent or its reply, and the last message seen per thread.
 - `orch-discord.timer` and its service, installed by `install.sh` next to the watchdog's; a scheduled task each minute on
   Windows.
-- Rejected: polling from the watchdog, which runs every 5 minutes, too slow for "quickly"; a webhook, which can't read.
+- Rejected: polling from the watchdog, which runs every 5 minutes, too slow for "quickly"; a webhook, which can't read;
+  direct messages with a name in front ("alphaprove: ..."), where a forgotten name reaches the wrong orchestrator or none.
 
 ## Security
 
-Whoever controls the owner's Discord account can answer agents that run without permission prompts. AC5, AC7 and AC8
-limit that; the owner accepted the rest on 2026-12-16 (typing the option's full name is enough for a deploy). The token
+Whoever controls the owner's Discord account can answer agents that run without permission prompts. AC6, AC8, AC9 and
+AC14 limit that; the owner accepted the rest on 2026-12-16 (typing the option's full name is enough for a deploy). The token
 is only read from `.env` and appears in no log, event, error or process argument.
 
 ## Tests
@@ -63,14 +85,19 @@ Unit and integration tests run against a local fake of Discord's API that record
 
 | AC | Level | Proves |
 | --- | --- | --- |
-| 1, 2, 4 | unit | the text of each kind, what is not sent, `allowed_mentions` is empty |
+| 1, 2, 4 | unit | the text of each kind, what is not sent, who can be pinged |
 | 3 | integration | `orch ask` returns at once and succeeds while the fake hangs or answers 500; no token in the event |
-| 5, 6, 7, 8 | integration | another user, a plain message, a number, a dangerous number, the full label, free text |
-| 9, 10, 11 | integration | check mark, closed question, an agent at a dialog, the same reply twice |
-| 12, 13 | integration | a reply to another machine's message; no request without open questions |
-| 1, 5, 6, 9 | E2E | `orch ask` as a process, a reply in the fake, `orch discord poll`, and the prompt reaches a stub herdr |
+| 5, 17 | integration | one thread per run, kept over a takeover, archived at the end |
+| 6 to 10 | integration | another user, a number, a dangerous number, the full label, free text, two open questions |
+| 11, 12 | integration | an agent at a dialog, the same message twice, a crash between delivery and the mark |
+| 13 | integration | `status` in both places prompts no agent |
+| 14, 15, 16 | integration | the right pane of two, the reply of the right turn, the channel |
+| 18, 19 | integration | two machines with one fake; no request without a run or question |
+| 1, 5, 7, 10 | E2E | `orch ask` as a process, an answer in the fake, `orch discord poll`, the prompt reaches a stub herdr |
+| 13, 14, 15 | E2E | two runs, a message in one thread, the answer in the same thread |
 
-Live, once, with the owner's OK: one test question answered from the phone.
+Live, once, with the owner's OK: one test question answered from the phone, and one message to a throwaway
+orchestrator.
 
 ## Open questions
 
