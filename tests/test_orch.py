@@ -881,6 +881,7 @@ def test_the_watchdog_leaves_a_takeover_that_began_while_it_looked(world, failed
     ({"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 9}}}, "busy"),
     ({"error": {"code": "pane_not_found"}}, "gone"),
     ({"result": {"process_info": {"shell_pid": 7}}}, None),
+    ({"result": {"process_info": {"shell_pid": None, "foreground_process_group_id": None}}}, None),
     ("no JSON", None),
 ])
 def test_what_a_panes_shell_is_doing(world, monkeypatch, out, state):
@@ -919,6 +920,10 @@ def test_no_account_switch_joins_a_retry(world, failed, monkeypatch):
 
 def drop_old(world, f):
     f.write(failed=world.t - 25 * 3600)
+
+
+def drop_failing_for_a_day(world, f):  # however late the last failure was
+    f.write(created=world.t - 25 * 3600, tries=2)
 
 
 def drop_read(world, f):  # after /clear, which took the handoff
@@ -962,7 +967,7 @@ def drop_worked(world, f):
     world.turn_end(W1, session="new")
 
 
-@pytest.mark.parametrize("setup", [drop_old, drop_read, drop_gone, drop_other, drop_reopened,
+@pytest.mark.parametrize("setup", [drop_old, drop_failing_for_a_day, drop_read, drop_gone, drop_other, drop_reopened,
                                    drop_stranger, drop_at_work, drop_worked])
 def test_a_takeover_that_needs_no_retry_is_dropped(world, failed, setup):
     setup(world, failed)
@@ -981,6 +986,21 @@ def test_the_lead_gets_no_nudge_while_its_takeover_is_retried(world, failed):
     world.turn_end(W1, ago=3600)
     world.run("watchdog")
     assert len(failed.spawned) == 1 and world.prompts == []
+
+
+def test_no_default_answer_joins_a_retry(world, failed):
+    """It would start the new agent's turn before the takeover's prompt, or go to the old one."""
+    q = ask_with_default(world)
+    failed.consumed()
+    failed.path.write_text(json.dumps(dict(json.loads(failed.path.read_text()), pane=BOSS)))
+    failed.lineage_of("new")
+    world.agent(BOSS, "idle", session="new")
+    world.t = T0 + 1800
+
+    world.run("watchdog")
+
+    assert len(failed.spawned) == 1 and default_prompts(world, q) == []
+    assert not question_now(world)["answered"]
 
 
 def test_the_watchdogs_unit_lets_a_retry_outlive_it():

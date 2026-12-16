@@ -78,7 +78,9 @@ IDS = (r"(?:\*\*)?D\d+[a-z]?\b(?:\*\*)?"
        r"(?:\s*(?:,\s*and\b|,|/|&|\band\b)\s*(?:\*\*)?D\d+[a-z]?\b(?:\*\*)?)*")
 # The decisions an entry ends: those right after one of these words, which start a clause.
 # "considered replacing D1" ends nothing, and "replaces D1's limit" changes only a part of D1.
-ENDS = re.compile(r"(?:^|[.,:;(\u2013\u2014-])[\s\"\u201c*]*(?:this )?"
+# What an entry quotes is left out: 'rejected: "replaces D1"' ends nothing either.
+QUOTED = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d")
+ENDS = re.compile(r"(?:^|[.,:;(\u2013\u2014-])[\s*]*(?:this )?"
                   r"(?:no longer in force|replaces|supersedes)\b"
                   rf"[\s:]*({IDS})(?!['\u2019]s)", re.I)
 LISTED = re.compile(rf"^\s{{0,3}}(?:[-*+]\s+)?{IDS}", re.M)
@@ -327,7 +329,7 @@ def users_open(log):
         who = AUTHOR.search(re.split(r"[\"\u201c]", text[:90])[0])
         if who and who.group(1).lower() in ("user", "owner"):
             found.add(m.group(1))
-        for ids in ENDS.findall(text):
+        for ids in ENDS.findall(QUOTED.sub("", text)):
             ended.update(d for d in re.findall(r"\bD\d+[a-z]?\b", ids) if d != m.group(1))
     return found - ended
 
@@ -680,7 +682,11 @@ def start_respawn(data, lineage, model):
            "created": time.time()}
     path = takeover_path(pane)  # kept from the start: no second one begins while it runs
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**job, "trying": time.time()}))
+    with open(path.with_name(".lock"), "w") as lock:  # shared with the watchdog
+        orch_os.lock(lock)
+        if time.time() - (load(path).get("trying") or 0) < RETRY_BUSY:
+            return False  # its retry began just now, and takes this handoff
+        path.write_text(json.dumps({**job, "trying": time.time()}))
     orch_os.spawn_detached([sys.executable, os.path.abspath(__file__), "--respawn", json.dumps(job)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
@@ -849,13 +855,13 @@ def respawn(job):
         herdr("agent", "prompt", pane, "/exit")
         for sig, wait in ((None, 20), (signal.SIGTERM, 10),
                           (getattr(signal, "SIGKILL", signal.SIGTERM), 5)):  # no SIGKILL on Windows
-            if sig and alive():
+            if sig and in_this_pane():
                 os.kill(pid, sig)
             for _ in range(wait):
-                if not alive():
+                if not in_this_pane():
                     break
                 time.sleep(1)
-            if not alive():
+            if not in_this_pane():
                 break
         else:
             return fail(f"claude pid {pid} would not exit")
@@ -873,7 +879,8 @@ def respawn(job):
         resumed = job.get("retry") and (job.get("saved") or not in_this_pane())
         if resumed:
             name, there = job.get("name"), pane_agent()
-            if there and not job.get("saved"):
+            # A new agent at work was prompted by someone.
+            if there and (not job.get("saved") or there.get("agent_status") == "working"):
                 return leave_alone(there)
             # No agent doesn't mean a free pane: an editor can have started there since.
             if not there and orch_os.shell_in(herdr, pane) != "free":
@@ -881,7 +888,12 @@ def respawn(job):
         else:
             there = None
             agent = json.loads(herdr("agent", "get", pane).stdout)["result"]["agent"]
+            session = (agent.get("agent_session") or {}).get("value")
+            if job.get("retry") and session != job.get("session"):  # /clear keeps the process
+                return leave_alone(agent)
             name = job["name"] = agent.get("name")
+            if not resume:
+                record(trying=time.time())  # with the name, if this process dies
             stopped = leave()
             if stopped is not None:
                 return stopped
@@ -904,6 +916,7 @@ def respawn(job):
                 saved = consume(lineage,
                                 f"takeover by {name or 'an unnamed agent'} in herdr pane {pane}")
                 job["saved"] = str(saved)
+                record(trying=time.time())  # or nobody finds it if this process dies now
             # Typed into the pane's shell, like the original launch; the env prefix keeps the
             # account that claude-acc selected (or the one queued by orch account), and the
             # lineage, for this session only.

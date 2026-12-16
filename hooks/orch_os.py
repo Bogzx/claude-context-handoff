@@ -301,7 +301,8 @@ def shell_in(herdr, pane):
         if "pane_not_found" in out.stdout + out.stderr:
             return "gone"
         info = json.loads(out.stdout)["result"]["process_info"]
-        return "free" if info["foreground_process_group_id"] == info["shell_pid"] else "busy"
+        front, shell = info["foreground_process_group_id"], info["shell_pid"]
+        return None if not (front and shell) else "free" if front == shell else "busy"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
 

@@ -930,8 +930,8 @@ def retry_step(rec, agent, at):
     """What to do about a failed takeover (context-handoff.py keeps it): "go", "wait" or "drop".
     For an old session that was opened again, `rec` gets the process it runs in now."""
     pane, saved = rec["pane"], rec.get("saved")
-    failed = rec.get("failed") or rec.get("created") or 0  # created: it died without a word
-    if (at - failed > RETRY_FOR
+    failed = rec.get("failed") or 0  # none: it died without a word
+    if (at - (rec.get("created") or failed) > RETRY_FOR
             or not Path(saved or Path(rec["dir"]) / "handoff.md").exists()):
         return "drop"
     if (rec.get("tries") or 0) >= TAKEOVER_TRIES:
@@ -977,21 +977,25 @@ def retry_takeovers(ags, dry_run):
             busy.add(rec["pane"])
             continue
         step = retry_step(rec, ags.get(rec["pane"]), at)
-        if load(path) != found:  # a turn end started a takeover meanwhile
-            busy.add(rec["pane"])
-            continue
         if step == "go":
             busy.add(rec["pane"])
         if dry_run:
             if step == "go":
                 print(f"would retry the takeover in {rec['pane']}")
-        elif step == "go":
-            save(path, dict(rec, trying=at))
+            continue
+        with open(path.with_name(".lock"), "w") as lock:  # shared with the turn ends
+            orch_os.lock(lock)
+            if load(path) != found:  # a turn end or another pass started one meanwhile
+                busy.add(rec["pane"])
+                continue
+            if step == "go":
+                save(path, dict(rec, trying=at))
+            elif step == "drop":
+                path.unlink(missing_ok=True)
+        if step == "go":
             orch_os.spawn_detached([sys.executable, str(HOOK), "--respawn",
                                     json.dumps(dict(rec, retry=True))], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif step == "drop":
-            path.unlink(missing_ok=True)
     return busy
 
 
@@ -1070,8 +1074,9 @@ def cmd_watchdog(args):
     claudes = pane_claudes()
     spill_pass(ags, claudes, args.dry_run)
     # One thing at a time in a pane: its retry first.
-    idle_switches({p: a for p, a in ags.items() if p not in retried}, claudes, args.dry_run)
-    default_answers(ags, args.dry_run)  # first: the loop below may save the runs it loads
+    others = {p: a for p, a in ags.items() if p not in retried}
+    idle_switches(others, claudes, args.dry_run)
+    default_answers(others, args.dry_run)  # first: the loop below may save the runs it loads
     state_path = ROOT / "watchdog.json"
     state = load(state_path)
     at = now()
