@@ -1171,8 +1171,9 @@ def cmd_watchdog(args):
         emit("nudge", f"Watchdog nudged {orch}", text, orch)
         if ignored == IGNORED or not prompted:
             emit("orch-not-acting", f"Orchestrator not acting: {orch} on {host}",
-                 ("the same problem after " + str(IGNORED) + " nudges: " if prompted
-                  else "could not prompt it: ") + "; ".join(reasons.values()), orch, push=True)
+                 ("the same problem after " + str(IGNORED) + " nudges:" if prompted
+                  else "could not prompt it:") + "".join(f"\n- {r}" for r in reasons.values()),
+                 orch, push=True)
     save(state_path, state)
     return 0
 

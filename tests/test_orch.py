@@ -679,6 +679,8 @@ def test_watchdog_tells_the_owner_when_nudges_are_ignored(world, tmp_path, monke
     assert len(world.prompts) == 4
     [alert] = pushed()
     assert alert[0] == "orch-not-acting" and "after 3 nudges" in alert[2]
+    [event] = [e for e in world.events() if e["kind"] == "orch-not-acting"]
+    assert "nudges:\n- " in event["body"]  # a line per reason
     world.run("watchdog")  # backed off to hourly now
     assert len(world.prompts) == 4
 

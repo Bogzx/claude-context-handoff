@@ -1191,6 +1191,216 @@ def test_a_long_turn_is_said_once_and_still_answered(box, discord, thread):  # A
     assert "Done now." in discord.sent(thread)[-1]["content"]
 
 
+# --- reading it on a phone --------------------------------------------------------------------
+
+def test_a_question_is_laid_out_in_parts(box, discord, thread):  # AC21, AC22
+    ask(box, discord, thread, *DEPLOY, "--default", "Wait", "--by", "+2h")
+    [q] = box.questions()
+    assert discord.sent(thread)[-1]["content"] == (
+        "**❓ Question**\n\nMerge PR #4?\n\n"
+        "**1.** Wait\n**2.** Deploy it ⚠️ deploy: type the full name\n\n"
+        f"Goes to **Wait** at {box.orch.clock(q['default_at'])} unless you answer.\n\n"
+        "-# Reply to this message with a number or in your own words.\n"
+        f"-# {BOSS} on box1 · `orch answer {q['id']} \"<answer>\"` · <@{OWNER}>")
+
+
+def test_a_question_without_options_offers_no_number(box, discord, thread):  # AC21
+    ask(box, discord, thread, text="What name?")
+    assert "\n-# Reply to this message to answer.\n" in discord.sent(thread)[-1]["content"]
+
+
+def test_an_alert_is_laid_out_in_parts(box, discord, thread):  # AC21
+    box.orch.emit("respawn-dialog", "Takeover waits at a dialog", f"{W1}: trust this folder?", W1,
+                  push=True)
+    assert discord.sent(thread)[-1]["content"] == (
+        "**⚠️ Takeover waits at a dialog**\n\ntrust this folder?\n\n"
+        f"-# {W1} on box1 · <@{OWNER}>")
+
+
+@pytest.mark.parametrize("kind", ["orch-stopped", "ask"])
+def test_however_long_the_text_the_end_is_there(box, discord, thread, kind):  # AC21, AC24
+    if kind == "ask":
+        options = [x for n in range(40) for x in ("--option", f"{n} " + "y" * 80)]
+        ask(box, discord, thread, *options, text="```\n" + "z" * 900)
+    else:
+        box.orch.emit(kind, "Stopped", "```\n" + "y" * 5000, BOSS, push=True)
+    text = discord.sent(thread)[-1]["content"]
+    assert len(text) <= 2000 and text.endswith(f" · <@{OWNER}>") and "…" in text
+    assert text.count("```") == 2  # closed, so the rest isn't code
+
+
+def test_an_options_name_is_shown_as_it_has_to_be_typed(box, discord, thread):  # AC22
+    asked = ask(box, discord, thread, "--option", "Wait", "--option", "Drop *_old", "--danger",
+                "destructive")
+    assert "**2.** Drop \\*\\_old ⚠️ destructive" in discord.sent(thread)[-1]["content"]
+    discord.say(thread, "Drop *_old", reply_to=asked)
+    box.poll()
+    assert box.questions()[0]["answer"] == "Drop *_old"
+
+
+def test_a_link_in_an_options_name_is_shown_in_full(box, discord, thread):  # AC22
+    ask(box, discord, thread, "--option", "[Deploy](https://example.com)", "--option", "<#42>")
+    text = discord.sent(thread)[-1]["content"]
+    assert "**1.** \\[Deploy\\](https://example.com)" in text and "**2.** \\<#42>" in text
+
+
+def test_an_options_spaces_do_not_matter(box, discord, thread):  # AC8, AC22
+    asked = ask(box, discord, thread, "--option", "Wait", "--option", "Deploy  it", "--danger",
+                "deploy")
+    assert "**2.** Deploy it ⚠️" in discord.sent(thread)[-1]["content"]
+    discord.say(thread, "Deploy it", reply_to=asked)
+    box.poll()
+    assert box.questions()[0]["answer"] == "Deploy  it"
+
+
+def test_status_is_laid_out_in_parts(box, discord, thread):  # AC23
+    busy_run(box)
+    [q] = box.questions()
+    discord.say(thread, "status")
+    box.poll()
+    head, workers, opened, report = discord.sent(thread)[-1]["content"].split("\n\n")
+    assert re.fullmatch(r"\*\*webshop\*\* on box1: \*\*idle\*\*, (8h00|7h59) left\n> release 6", head)
+    assert workers == f"**Workers**\n- `{W1}` builder: working"
+    assert opened == f"**Open questions**\n- Merge PR #4? (`{q['id']}`)"
+    assert report == "**Last report**\n3 of 5 fixes are in"
+
+
+def test_code_in_a_question_swallows_nothing_of_the_status(box, discord, thread):  # AC23, AC24
+    ask(box, discord, thread, text="```\nTraceback\n```\nRevert?")
+    discord.say(thread, "status")
+    box.poll()
+    text = discord.sent(thread)[-1]["content"]
+    assert "- Traceback (`q" in text and "```" not in text
+
+
+def test_an_alert_without_a_pane_keeps_its_text(box, discord, thread):  # AC21
+    box.orch.emit("test", "Check", "None: no workers left", push=True)
+    assert "None: no workers left" in discord.sent(CHANNEL)[-1]["content"]
+
+
+def answer_of(box, discord, thread, last):
+    """What the thread shows when the orchestrator's turn ends with the text `last`."""
+    discord.say(thread, "how far are you?")
+    box.poll()
+    box.t += MINUTE
+    box.transcript(BOSS, {"type": "user", "message": {"content": delivered(box)}})
+    box.t += MINUTE
+    box.turn_end(BOSS, last)
+    box.poll()
+    return discord.sent(thread)[-1]["content"]
+
+
+def test_a_table_becomes_a_list(box, discord, thread):  # AC24
+    assert answer_of(box, discord, thread, (
+        "Two left:\n\n| PR | State |\n| --- | :---: |\n| #4 | green |\n| #5 | |\n\nDone.\n"
+        "```\n| a | b |\n| - | - |\n| c | d |\n```")) == (
+        "Two left:\n\n- **#4** · State: green\n- **#5**\n\nDone.\n"
+        "```\n| a | b |\n| - | - |\n| c | d |\n```")
+
+
+def test_a_table_without_rows_is_left_as_it_is(box, discord, thread):  # AC24
+    table = "| PR | State |\n| --- | --- |"
+    assert answer_of(box, discord, thread, table) == table
+
+
+def test_an_empty_first_cell_shifts_nothing(box, discord, thread):  # AC24
+    assert answer_of(box, discord, thread, (
+        "| PR | State | Notes |\n| --- | --- | --- |\n|| red | failing |")) == (
+        "- State: red · Notes: failing")
+
+
+def test_a_tables_own_asterisks_stay(box, discord, thread):  # AC24
+    assert answer_of(box, discord, thread, (
+        "| Pattern | Action |\n| --- | --- |\n| *.csv | keep |\n| * | drop |\n| **a** | keep |")) == (
+        "- *.csv · Action: keep\n- * · Action: drop\n- **a** · Action: keep")
+
+
+def test_a_cut_answer_says_so_and_closes_its_code(box, discord, thread):  # AC24
+    text = answer_of(box, discord, thread, "Log:\n```\n" + "w" * 4000)
+    assert len(text) <= 1800 and text.endswith("…\n```")
+
+
+def test_the_orchestrator_is_asked_for_an_answer_for_a_phone(box, discord, thread):  # AC24
+    discord.say(thread, "how far are you?")
+    box.poll()
+    assert "phone" in delivered(box) and "no tables" in delivered(box)
+
+
+@pytest.mark.parametrize("goal, shown", [
+    ("merge both PRs once the checks pass, 2 yes, 3 yes", "merge both PRs once the checks pass"),
+    ("release v0.13 (Linux + Windows)", "release v0.13"), ("release 6 [Linux]", "release 6"),
+    ("make the import of old orders from the shop twice as fast as today",
+     "make the import of old orders from the shop twice…")])
+def test_the_threads_name_is_short(box, discord, goal, shown):  # AC25
+    box.start_run(goal=goal)
+    box.poll()
+    [thread] = discord.threads()
+    assert thread["name"] == f"webshop / box1 / {shown}"
+
+
+@pytest.mark.parametrize("when", ["before the look", "during the look"])
+def test_own_words_on_a_closed_question_reach_the_orchestrator(box, discord, thread, when):  # AC10
+    asked = ask(box, discord, thread, *DEPLOY)
+    if when == "before the look":
+        box.run("answer", box.questions()[0]["id"], "Wait")
+    else:
+        discord.say(thread, "1", reply_to=asked)
+    said = discord.say(thread, "then fix the login first", reply_to=asked)
+    box.poll()
+    assert box.questions()[0]["answer"] == "Wait"
+    pane, text = box.prompts()[-1]
+    assert pane == BOSS and f"[Discord message {said}]" in text
+    assert "then fix the login first" in text and "Merge PR #4?" in text and "'Wait'" in text
+    assert "approves no deploy" in text and "no approval of" not in text
+    assert (said, EYES) in discord.reactions and (said, CHECK) not in discord.reactions
+
+
+def test_own_words_that_wait_are_said_to_wait_once(box, discord, thread):  # AC10, AC11
+    asked = ask(box, discord, thread)
+    box.agent(BOSS, "blocked")
+    discord.say(thread, "fix the login first", reply_to=asked)
+    box.poll()
+    path = box.root / "runs" / f"{BOSS.replace(':', '-')}.json"
+    run = json.loads(path.read_text())
+    run["questions"][0].update(answer="no", answered=box.t)  # at the desk
+    path.write_text(json.dumps(run))
+    with discord.lock:
+        for m in discord.messages[thread]:
+            m.pop("nonce", None)  # minutes later Discord has forgotten it
+    before = len(discord.sent(thread))
+    box.poll()
+    assert len(discord.sent(thread)) == before
+    box.agent(BOSS, "idle")
+    box.poll()
+    assert "fix the login first" in box.prompts()[-1][1] and "'no'" in box.prompts()[-1][1]
+
+
+def test_an_answer_saved_before_an_update_is_let_go_once_closed(box, discord, thread):  # AC10
+    asked = ask(box, discord, thread)
+    box.refuse(BOSS)
+    discord.say(thread, "yes", reply_to=asked)
+    box.poll()
+    path = box.root / "discord.json"
+    state = json.loads(path.read_text())
+    del state["inbox"][0]["said"]  # the version before did not save it
+    path.write_text(json.dumps(state))
+    box.refuse()
+    box.run("answer", box.questions()[0]["id"], "no")
+    box.poll()
+    assert "already closed" in discord.sent(thread)[-1]["content"]
+    assert json.loads(path.read_text())["inbox"] == []
+
+
+@pytest.mark.parametrize("said", ["2", "deploy IT"])
+def test_a_pick_on_a_closed_question_reaches_nobody(box, discord, thread, said):  # AC10
+    asked = ask(box, discord, thread, *DEPLOY)
+    box.run("answer", box.questions()[0]["id"], "Wait")
+    before = len(box.prompts())
+    discord.say(thread, said, reply_to=asked)
+    box.poll()
+    assert len(box.prompts()) == before and "Wait" in discord.sent(thread)[-1]["content"]
+
+
 # --- machines ---------------------------------------------------------------------------------
 
 @pytest.fixture
