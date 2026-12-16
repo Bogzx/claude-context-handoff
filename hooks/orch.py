@@ -21,6 +21,7 @@ at every turn end (background tasks still running, last message). From those two
                   when it is next idle (the watchdog does it) or at its next handoff.
   orch usage      account windows from the statusline and tokens per agent (orch_usage.py).
   orch new        a new orchestrator in a new herdr tab: brief, decision log, run (orch_new.py).
+  orch review     a read-only review of a branch by another provider's model (orch_review.py).
 
 Agents report at turn end through the orch MCP server (orch_mcp.py), into
 ~/.claude/handoffs/agents/<pane>.json next to the Stop hook's status.
@@ -1783,6 +1784,12 @@ def cmd_new(args):
     return orch_new.main(args)
 
 
+def cmd_review(args):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import orch_review
+    return orch_review.main(args)
+
+
 def cmd_notify(args):
     emit("test", args.title, args.body, push=True)
     return 0
@@ -1922,6 +1929,18 @@ def main(argv=None):
     u.add_argument("--json", action="store_true")
     u.set_defaults(func=cmd_usage)
 
+    rv = sub.add_parser("review", help="have another provider's model review a branch, read-only")
+    rv.add_argument("--intent", required=True,
+                    help="file that says what the change is for: the spec")
+    rv.add_argument("--repo", default=".")
+    rv.add_argument("--base", default="origin/main")
+    rv.add_argument("--head", default="HEAD")
+    rv.add_argument("--by", choices=["agy", "codex"],
+                    help="only this reviewer (default: agy, then codex if agy gives no review)")
+    rv.add_argument("--model", help="with --by; agy takes Gemini Neon models only")
+    rv.add_argument("--out", help="write the report (JSON) here instead of printing it")
+    rv.set_defaults(func=cmd_review)
+
     n = sub.add_parser("notify", help="send a test alert through the notify command")
     n.add_argument("title")
     n.add_argument("body")
@@ -1936,4 +1955,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # orch_new and orch_review import orch: they get this module, not a second copy, whose Refused
+    # main() wouldn't recognise, so its reason was never printed.
+    sys.modules["orch"] = sys.modules["__main__"]
     sys.exit(main())

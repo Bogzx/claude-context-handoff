@@ -15,6 +15,8 @@ Runs on Linux and Windows; the OS is detected (see [Windows](#windows)).
 `orch` (in `hooks/orch.py`) keeps a herdr orchestration moving across those takeovers: a run registered per
 orchestrator pane, one shared wait, parked workers and a watchdog timer (see [Orchestration runs](#orchestration-runs-orch)).
 
+Two skills hold the workflow on top of them: `/orchestrate` and `worker` (see [The workflow](#the-workflow-skills)).
+
 In daily use on three machines since 2026-10-24.
 
 ## Stages
@@ -137,6 +139,33 @@ The log stays in `~/.claude/handoffs`, not in the repo. Several agents share a w
 untracked files, and logs can mention prod details. Decisions the project needs beyond one piece of work still belong
 in the repo's own docs.
 
+## The workflow (skills)
+
+`/orchestrate <goal>` (`skills/orchestrate/`) makes an agent run a fleet. Every feature takes the same route:
+
+1. A spec agent writes the spec, with numbered acceptance criteria.
+2. The same agent writes the relevant unit, integration and E2E tests from it, before there is code. They have to fail for
+   the right reason.
+3. Another agent implements until those tests pass. It may not change them.
+4. The orchestrator checks the diff and runs the full suite.
+5. A model from another provider reviews the PR (`orch review`).
+6. Merge, then a check where it runs.
+
+A bug fix starts with a failing test and joins at step 3. `SKILL.md` is short; the spec, brief, fleet and review files
+under `references/` are read at their stage. The `worker` skill (`skills/worker/`) has the rules for the agents that get
+the briefs. Hard limits such as secrets, production and "ask first" stay in your own `CLAUDE.md`.
+
+### Outside review (orch review)
+
+`orch review --intent docs/specs/<spec>.md [--base origin/main] [--head HEAD] [--out report.json]` clones the repo into a
+temporary folder, so the reviewer gets tracked files only, and adds the diff and the spec. It asks `agy` on
+`gemini-4-neon-high` first, then `codex` in its read-only sandbox if `agy` gave no review. `--by agy` or `--by codex`
+picks one. `agy` can run Claude models too, so any model that isn't Neon is refused.
+
+It exits 0 on approve, 1 when changes are wanted, 2 when it refuses to start and 3 when nobody gave a review. `agy` exits
+0 with an empty answer when it was denied a tool, so only an answer in the expected form counts. The code goes to that
+provider: decide per repo whether that is fine.
+
 ## Orchestration runs (orch)
 
 `hooks/orch.py`, installed as `~/.local/bin/orch`. It came from an audit of four orchestrator runs (2026-11-05). The
@@ -155,6 +184,7 @@ the whole fleet overnight (11.8 h), and "today's work is done" with three worker
 | `orch decisions [--pane P] [--json]` | The pane's newest decision log, parsed: id, time, who (user or agent), the user's quote, what, why (only from an explicit "Why:" or "because"; everything else stays in what), and `superseded_by` when a later entry says "replaces D7", "instead of D7" or "supersedes D7". In log order. |
 | `orch account [<pane> <N>] [--now \| --when-idle \| --at-handoff]`, `orch account --default N`, `orch account --name N NAME` | Which Claude account (`claude-acc N`) an agent runs on, and moving it to another one (see Accounts). |
 | `orch usage [--json] [--hours 24]`, `orch usage capture` | Account limits and tokens per agent (see Usage). |
+| `orch review --intent FILE [--base REF] [--head REF] [--by agy\|codex] [--out FILE]` | A read-only review by another provider's model (see Outside review). |
 | `orch watchdog [--dry-run]` | One watchdog pass. A systemd user timer runs it every 5 minutes. |
 | `orch new --cwd DIR --goal "..." --until +8h [--model M] [--effort E] [--account N\|auto] [--plan-first] [--rules "..."] [--id ID] [--dry-run]` | Starts a new orchestrator on this machine (see New orchestrator). |
 
@@ -385,7 +415,7 @@ cd claude-context-handoff
 The OS is detected: `install.sh` hands over to `install.ps1` on Windows, and `hooks/orch_os.py` holds what differs at
 run time. See [Windows](#windows) for what that changes.
 
-`install.sh` copies `hooks/` into `~/.claude/hooks/`, links `~/.local/bin/orch` to `orch.py`, installs and starts the
+`install.sh` copies `hooks/` into `~/.claude/hooks/` and the two skills into `~/.claude/skills/`, links `~/.local/bin/orch` to `orch.py`, installs and starts the
 `orch-watchdog.timer` systemd user unit, registers the `orch` MCP server at user scope in every account
 (`claude mcp add --scope user orch -- python3 ~/.claude/hooks/orch_mcp.py`, skipped where it is already there), and
 runs `context-handoff-install.py`, which merges the hooks and env into `~/.claude/settings.json`. For other hosts it copies the files to `~/.cache/claude-context-handoff` there and runs the

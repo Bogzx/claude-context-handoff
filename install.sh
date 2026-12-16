@@ -11,13 +11,19 @@ if [ $# -eq 0 ]; then
   esac
 fi
 hooks=(hooks/context-handoff.py hooks/context-handoff-install.py hooks/orch.py hooks/orch_mcp.py
-       hooks/orch_usage.py hooks/orch_new.py hooks/orch_os.py)
+       hooks/orch_usage.py hooks/orch_new.py hooks/orch_os.py hooks/orch_review.py)
 units=(systemd/orch-watchdog.service systemd/orch-watchdog.timer)
 files=("${hooks[@]}" "${units[@]}" install.sh)
+skills=(orchestrate worker)
 if [ $# -eq 0 ]; then
   export PATH="$HOME/.local/bin:$PATH"  # where claude lives; not on a non-interactive ssh PATH
   mkdir -p ~/.claude/hooks ~/.local/bin ~/.config/systemd/user
   cp "${hooks[@]}" ~/.claude/hooks/
+  for s in "${skills[@]}"; do  # replaced whole, so a file dropped here doesn't stay there
+    mkdir -p ~/.claude/skills
+    rm -rf ~/.claude/skills/"${s:?}"
+    cp -r "skills/$s" ~/.claude/skills/
+  done
   chmod +x ~/.claude/hooks/orch.py ~/.claude/hooks/orch_mcp.py
   ln -sfn ~/.claude/hooks/orch.py ~/.local/bin/orch
   # The phone app's gateway, which earlier versions installed, is gone (2026-12-16).
@@ -52,6 +58,7 @@ fi
 for host in "$@"; do
   echo "== $host"
   ssh "$host" 'mkdir -p ~/.cache/claude-context-handoff/hooks ~/.cache/claude-context-handoff/systemd'
+  scp -qr skills "$host:.cache/claude-context-handoff/"
   for f in "${files[@]}"; do scp -q "$f" "$host:.cache/claude-context-handoff/$f"; done
   ssh "$host" 'cd ~/.cache/claude-context-handoff && bash install.sh'
 done
