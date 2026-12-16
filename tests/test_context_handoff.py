@@ -297,6 +297,33 @@ def test_one_line_may_hold_several_decisions(hook, run):
     assert hook.log_problem(lineage) is None
 
 
+@pytest.mark.parametrize("entry, ended", [
+    ("no longer in force: D2, because the new runner complies with D1.", {"D2"}),
+    ("no longer in force: D1, D2, and **D3** (see D4).", {"D1", "D2", "D3"}),
+    ("replaces D1 and D2; D3 stays.", {"D1", "D2"}),
+    ("this is replaced by D1 one day, see D2.", set()),
+    ("keeps to D1, D2 and D3.", set()),
+])
+def test_only_the_decisions_named_as_ended_are_ended(hook, entry, ended):
+    log = "".join(f"- D{n} 2026-12-14, user: x.\n" for n in (1, 2, 3, 4)) + f"- D5 agent: {entry}\n"
+    assert hook.users_open(log) == {"D1", "D2", "D3", "D4"} - ended
+
+
+@pytest.mark.parametrize("bullet", ["- ", "* ", "+ ", "  - "])
+def test_every_kind_of_bullet_needs_a_number(hook, tmp_path, bullet):
+    lineage = hook.new_lineage(tmp_path, "s1")
+    append(lineage / "decisions.md", "- D1 agent: a.\n")
+    append(lineage / hook.IN_FORCE, f"{bullet}D1 a\n")
+    assert hook.log_problem(lineage) is None
+    append(lineage / hook.IN_FORCE, f"{bullet}Ask before deploying.\n")
+    assert "Ask before deploying" in hook.log_problem(lineage)
+
+
+def test_a_line_counts_for_the_decisions_it_starts_with_only(hook):
+    assert hook.listed_ids("- D2 (agent) rebase before a push, per D1.\n"
+                           "- **D3**, D4 & D5: x D6\n") == {"D2", "D3", "D4", "D5"}
+
+
 def test_every_line_of_the_list_has_its_number(hook, run):
     """Without one, nothing notices when the line disappears."""
     run("PostToolUse", tokens=450_000)
@@ -1193,6 +1220,7 @@ def test_a_retry_prompts_a_new_agent_that_is_up_and_starts_no_second_one(hook, t
     configure(prompt_starts=False)
     assert hook.respawn(takeover.job) is False
     configure()
+    (takeover.state.parent / "s2.json").write_text(json.dumps({"dir": takeover.job["dir"]}))
     before = len(calls())
 
     assert hook.respawn(dict(record_of(hook), retry=True)) is True
@@ -1211,24 +1239,110 @@ def test_a_retry_types_nothing_when_someone_started_an_agent_there(hook, takeove
     assert typed(calls) == [] and (Path(takeover.job["dir"]) / "handoff.md").exists()
 
 
-def test_the_third_failure_is_the_last(hook, takeover, herdr_stub):
+@pytest.fixture
+def turn_end(hook, takeover, monkeypatch):
+    """The old session, still in the pane, ends a turn; returns the takeovers started so far."""
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+    monkeypatch.setattr(hook.os, "kill", lambda pid, sig: None)  # it ignores that
+    os.utime(Path(takeover.job["dir"]) / "handoff.md", (time.time() - 60,) * 2)
+    monkeypatch.setattr(hook, "IN_HERDR", True)
+    monkeypatch.setenv("HERDR_PANE_ID", PANE)
+    monkeypatch.setattr(hook, "claude_pid", os.getpid)
+    started = []
+    monkeypatch.setattr(hook.orch_os, "spawn_detached",
+                        lambda args, **kw: started.append(json.loads(args[-1])))
+
+    def stop():
+        hook.threshold("Stop", {"session_id": "s1", "transcript_path": str(takeover.transcript)},
+                       hook.ROOT / "work-proj", takeover.state)
+        return started
+    return stop
+
+
+def test_the_third_failure_is_the_last(hook, takeover, herdr_stub, turn_end):
     _, configure = herdr_stub
     configure(stays=True)
-
-    hook.respawn(dict(takeover.job, tries=hook.TAKEOVER_TRIES - 1))
+    hook.respawn(takeover.job)
+    for _ in range(hook.TAKEOVER_TRIES - 1):  # the watchdog's
+        hook.respawn(dict(record_of(hook), retry=True))
 
     assert record_of(hook)["tries"] == hook.TAKEOVER_TRIES
-    assert "respawned" in json.loads(takeover.state.read_text())  # no turn end tries again
+    assert turn_end() == [] and turn_end() == []
+    assert record_of(hook)["tries"] == hook.TAKEOVER_TRIES
+
+    later = time.time() + 5  # a handoff written after it is a new takeover
+    os.utime(Path(takeover.job["dir"]) / "handoff.md", (later, later))
+    takeover.state.write_text(json.dumps({"dir": takeover.job["dir"], "soft": 1.0}))
+    [job] = turn_end()
+    assert job["tries"] == 0
+
+
+def test_a_turn_end_starts_no_second_takeover_while_one_is_retried(hook, takeover, herdr_stub,
+                                                                  turn_end):
+    _, configure = herdr_stub
+    configure(stays=True)
+    hook.respawn(takeover.job)
+    path = hook.takeover_path(PANE)
+    path.write_text(json.dumps(dict(record_of(hook), trying=time.time())))
+
+    assert turn_end() == [] and record_of(hook)["trying"]
+
+
+def test_a_retry_that_is_postponed_keeps_its_count(hook, takeover, herdr_stub, monkeypatch):
+    _, configure = herdr_stub
+    configure(old="blocked")
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+
+    hook.respawn(dict(takeover.job, retry=True, name="w1", tries=2, trying=time.time()))
+
+    kept = record_of(hook)
+    assert kept["tries"] == 2 and not kept.get("trying") and not kept.get("retry")
+
+
+def test_a_retry_leaves_an_agent_that_is_not_its_own_alone(hook, takeover, herdr_stub, tmp_path):
+    """Someone started it after the watchdog looked."""
+    calls, _ = herdr_stub
+    lineage = Path(takeover.job["dir"])
+    (lineage / "handoff.md").rename(lineage / "gen-01.md")
+    pane_is(tmp_path, "new")
+
+    job = dict(takeover.job, retry=True, name="w1", saved=str(lineage / "gen-01.md"), tries=1)
+    assert hook.respawn(job) is False
+
+    assert typed(calls) == [] and not [c for c in calls() if c[:2] == ["agent", "rename"]]
+
+
+def test_a_retry_takes_no_new_agent_for_the_old_one(hook, takeover, herdr_stub, tmp_path,
+                                                    monkeypatch):
+    """The new agent can get the old one's pid."""
+    calls, _ = herdr_stub
+    lineage = Path(takeover.job["dir"])
+    (lineage / "handoff.md").rename(lineage / "gen-01.md")
+    pane_is(tmp_path, "new")
+    (takeover.state.parent / "s2.json").write_text(json.dumps({"dir": str(lineage)}))
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: "claude")
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": PANE})
+    killed = []
+    monkeypatch.setattr(hook.os, "kill", lambda *a: killed.append(a))
+
+    job = dict(takeover.job, retry=True, name="w1", saved=str(lineage / "gen-01.md"), tries=1)
+    assert hook.respawn(job) is True
+
+    assert killed == [] and len(prompts(calls)) == 1
+    assert ["agent", "prompt", PANE, "/exit"] not in calls()
 
 
 def test_a_takeover_from_the_next_turn_end_counts_on_from_the_failure(hook, takeover, monkeypatch):
+    os.utime(Path(takeover.job["dir"]) / "handoff.md", (time.time() - 60,) * 2)
     monkeypatch.setenv("HERDR_PANE_ID", PANE)
     monkeypatch.setattr(hook, "claude_pid", os.getpid)
     started = []
     monkeypatch.setattr(hook.subprocess, "Popen", lambda args, **kw: started.append(args))
     path = hook.takeover_path(PANE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dict(takeover.job, tries=2)))
+    path.write_text(json.dumps(dict(takeover.job, tries=2, failed=time.time())))
 
     hook.start_respawn({"session_id": "s1"}, Path(takeover.job["dir"]), "claude-opus-5-5")
     hook.start_respawn({"session_id": "s1"}, Path("another lineage"), "claude-opus-5-5")

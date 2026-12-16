@@ -85,8 +85,8 @@ stopped:
 
 It waits while something else runs in the pane or a dialog is open. It drops the job when there is nothing left to do:
 someone else's agent is in the pane, the new agent has worked already, the handoff was read by a `/clear`, or 24 hours
-have passed. A session that the user opened again takes over at its next turn end. After three failures in a row it is
-left to the owner; each failure alerts and says which try it was and what was in the pane.
+have passed. A session that the user opened again takes over at its next turn end. After three failures with the same
+handoff it is left to the owner; each failure alerts and says which try it was and what was in the pane.
 
 The watchdog's systemd unit has `KillMode=process`, because by default systemd would end the retry with the unit. On
 Windows a pane without an agent is only retried if herdr reports its foreground process group; that is not tested.

@@ -921,24 +921,42 @@ def shell_in(pane):
         return None
 
 
+def at_dialog(pane):
+    """Whether the screen ends with one of Claude's dialogs: herdr can call that idle."""
+    words = " ".join(screen_lines(pane, 40, "visible") or []).split()
+    return "Esc to cancel" in " ".join(words[-8:])
+
+
+def claude_of(pid, pane):
+    """Whether pid is a claude in this pane: pids get reused."""
+    try:
+        return is_claude(pid) and orch_os.environ(pid).get("HERDR_PANE_ID") == pane
+    except OSError:
+        return False
+
+
 def retry_step(rec, agent, at):
     """What to do about a failed takeover (context-handoff.py keeps it): "go", "wait" or "drop"."""
     pane, saved = rec["pane"], rec.get("saved")
-    if ((rec.get("tries") or 0) >= TAKEOVER_TRIES or at - (rec.get("failed") or 0) > RETRY_FOR
+    if (at - (rec.get("failed") or 0) > RETRY_FOR
             or not Path(saved or Path(rec["dir"]) / "handoff.md").exists()):
         return "drop"
+    if (rec.get("tries") or 0) >= TAKEOVER_TRIES:
+        return "wait"  # for the owner. Kept, or the next turn end would start over
     if not agent:
         return {"free": "go", "gone": "drop"}.get(shell_in(pane), "wait")
-    if agent.get("agent_status") == "blocked" or not_typable(pane):
+    if agent.get("agent_status") == "blocked" or not_typable(pane) or at_dialog(pane):
         return "wait"
     session = (agent.get("agent_session") or {}).get("value")
     idle = agent.get("agent_status") in ("idle", "done")
-    if not saved:  # the old agent, which wouldn't exit; one the user reopened has its turn end
-        return "go" if idle and session == rec.get("session") and is_claude(rec["pid"]) else "drop"
-    ours = load(ROOT / "state" / f"{session}.json").get("dir") == rec["dir"]
     turn = status_of(pane)
-    worked = turn.get("session") == session and turn.get("event") == "Stop"
-    return "go" if ours and idle and not worked else "drop"
+    turn = turn if turn.get("session") == session else {}
+    if not saved:  # the old agent, which wouldn't exit; one the user reopened has its turn end
+        if session != rec.get("session") or not claude_of(rec["pid"], pane):
+            return "drop"
+        return "go" if idle and not turn.get("background_tasks") else "wait"
+    ours = load(ROOT / "state" / f"{session}.json").get("dir") == rec["dir"]
+    return "go" if ours and idle and turn.get("event") != "Stop" else "drop"
 
 
 def retry_takeovers(ags, dry_run):
@@ -1041,7 +1059,8 @@ def cmd_watchdog(args):
     retried = retry_takeovers(ags, args.dry_run)
     claudes = pane_claudes()
     spill_pass(ags, claudes, args.dry_run)
-    idle_switches(ags, claudes, args.dry_run)
+    # One thing at a time in a pane: its retry first.
+    idle_switches({p: a for p, a in ags.items() if p not in retried}, claudes, args.dry_run)
     default_answers(ags, args.dry_run)  # first: the loop below may save the runs it loads
     state_path = ROOT / "watchdog.json"
     state = load(state_path)

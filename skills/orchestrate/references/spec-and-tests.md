@@ -16,7 +16,8 @@ Use a strong model (Opus, effort high): a mistake here is built by everyone afte
 7. **Open questions**, each with a recommendation.
 
 You check that every sentence of the request is in there, that nothing else is, and that an implementer could start
-without asking. Product decisions go to the user. If the user said to work on your own, decide and log it.
+without asking. Big product decisions go to the user, small ones you take and log (SKILL.md, "What to ask the user"). If
+the user said to work on your own, decide and log them all, except "Ask first".
 
 ## The tests
 

@@ -34,11 +34,35 @@ Read the file for a stage when you reach it:
 
 ## Start
 
-1. Restate the goal in the user's words, and list the features and fixes in it. Ask only what you can't decide, in one
-   `orch ask`.
+1. Restate the goal in the user's words, and list the features and fixes in it. Ask only about big
+   decisions (below), in one `orch ask`.
 2. Split by file ownership: no file has two owners at the same time. Say the split in one message (worker, model, files,
    first task), then start unless told to wait.
 3. Start the workers and register the run (fleet.md). Two or three workers are enough to begin with.
+
+## What to ask the user
+
+Only big decisions. Everything else you decide, write down in the decision log with the reason, and mention in the next
+status. The user can overrule it.
+
+**Ask** when a wrong choice is expensive or can't be undone:
+- anything under "Ask first" in the user's CLAUDE.md: deploys, production writes, money, deleting what isn't yours;
+- what the product is: a feature added, dropped or clearly different from the request, who it is for, what it costs;
+- two readings of the request that lead to very different work;
+- only the user can do it: a login, a key, access.
+
+**Decide yourself**: names, wording, layout details, defaults, limits, libraries already in use, file structure, the
+order of work, which worker or model, test details, whether a review finding is right, small gaps in a spec. Take the
+option that is easiest to change later and closest to what the repo does already.
+
+Before you ask: can you find the answer in the request, the decision log, the repo or by trying it? Would you go ahead
+with your own recommendation if nobody answered? Then do that and don't ask.
+
+When you do ask:
+- one `orch ask` with everything that is open, not one after another; what can wait goes with the next one;
+- one or two sentences in plain words, the options, and your recommendation first;
+- a `--default` and `--by` whenever going ahead is safe, and the rest of the fleet keeps working;
+- never "shall I continue?", and never the same question twice.
 
 ## While it runs
 
@@ -46,8 +70,8 @@ Read the file for a stage when you reach it:
   then the diff), judge it, hand out the next task or park the worker, and arm the wait again.
 - A worker's "done" is a claim. Accept it only with the command it ran and the result. Code with no test evidence goes
   back.
-- Answer workers yourself. Send the user decisions only, batched in one `orch ask`, and keep the rest going. When the
-  user answers in the chat, close the question: `orch answer <id> "<their words>"` (`orch status` lists the open ones).
+- Answer workers yourself, and decide small things yourself (see "What to ask the user"). When the user answers in the
+  chat, close the question: `orch answer <id> "<their words>"` (`orch status` lists the open ones).
 - Keep a queue with one briefed task ready per worker. One spec agent can be a feature ahead of the implementers.
 - Keep `.agents/HANDOFF.md` true: goal, stage of every feature, owners, next steps. Replace stale lines.
 - End every working turn with the orch `report` tool, then a short status.

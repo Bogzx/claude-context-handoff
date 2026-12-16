@@ -731,7 +731,9 @@ def failed(world, monkeypatch):
     (lineage / "handoff.md").write_text("STATE")
     spawned = []
     monkeypatch.setattr(world.orch.orch_os, "spawn_detached", lambda cmd, **kw: spawned.append(cmd))
-    monkeypatch.setattr(world.orch, "is_claude", lambda pid: pid == 77)
+    monkeypatch.setattr(world.orch, "is_claude", lambda pid: pid in (77, 78))
+    monkeypatch.setattr(world.orch.orch_os, "environ",
+                        lambda pid: {"HERDR_PANE_ID": W1 if pid == 77 else "w9:p9"})
 
     class Failed:
         path = world.root / "takeovers" / "w1-p1.json"
@@ -802,15 +804,54 @@ def test_a_new_agent_at_a_dialog_is_waited_for(world, failed):
     assert failed.spawned == [] and failed.path.exists()
 
 
+@pytest.mark.parametrize("state", [True, False], ids=["hook ran", "before its hook"])
+def test_a_dialog_that_herdr_calls_idle_is_waited_for_too(world, failed, monkeypatch, state):
+    failed.consumed()
+    world.agent(W1, "idle", session="new")
+    if state:
+        failed.lineage_of("new")
+    screen = ["Do you trust this folder?", "Enter to confirm · Esc to cancel"]
+    monkeypatch.setattr(world.orch, "screen_lines", lambda *a, **k: screen)
+    world.run("watchdog")
+    assert failed.spawned == [] and failed.path.exists()
+
+
 def test_an_old_agent_that_would_not_exit_is_tried_again_when_idle(world, failed):
     failed.write(pid=77)
+    world.agent(W1, "working")
+    world.run("watchdog")
+    assert failed.spawned == [] and failed.path.exists()  # its turn end may do it first
+
     world.agent(W1, "idle")
+    world.turn_end(W1, bg=["a test run"])
+    world.run("watchdog")
+    assert failed.spawned == []  # /exit would kill that
+
+    world.turn_end(W1)
     world.run("watchdog")
     assert len(failed.spawned) == 1
 
 
-def drop_spent(world, f):
-    f.write(tries=3)
+def test_a_spent_takeover_is_kept_so_that_no_turn_end_starts_over(world, failed):
+    failed.write(tries=3)
+    world.run("watchdog")
+    assert failed.spawned == [] and failed.path.exists()
+
+
+def test_no_account_switch_joins_a_retry(world, failed, monkeypatch):
+    failed.write(pid=77)
+    world.agent(W1, "idle")
+    world.agent(W2, "idle")
+    for pane in (W1, W2):
+        world.turn_end(pane)
+    (world.root / "accounts.json").write_text(json.dumps({"switch": {
+        p: {"account": "2", "when": "idle", "reason": "limit", "time": T0} for p in (W1, W2)}}))
+    switched = []
+    monkeypatch.setattr(world.orch, "switch_job", lambda pane, *a: ({"pane": pane}, None))
+    monkeypatch.setattr(world.orch, "apply_switch",
+                        lambda job: switched.append(job["pane"]))
+    world.run("watchdog")
+    assert len(failed.spawned) == 1 and switched == [W2]
 
 
 def drop_old(world, f):
@@ -832,6 +873,11 @@ def drop_reopened(world, f):  # by the user: its own turn end takes over
     world.agent(W1, "idle")
 
 
+def drop_reused_pid(world, f):  # reopened, and the old pid is a claude of another pane
+    f.write(pid=78)
+    world.agent(W1, "idle")
+
+
 def drop_stranger(world, f):
     f.consumed()
     world.agent(W1, "idle", session="other")
@@ -850,7 +896,7 @@ def drop_worked(world, f):
     world.turn_end(W1, session="new")
 
 
-@pytest.mark.parametrize("setup", [drop_spent, drop_old, drop_read, drop_gone, drop_reopened,
+@pytest.mark.parametrize("setup", [drop_old, drop_read, drop_gone, drop_reopened, drop_reused_pid,
                                    drop_stranger, drop_at_work, drop_worked])
 def test_a_takeover_that_needs_no_retry_is_dropped(world, failed, setup):
     setup(world, failed)
