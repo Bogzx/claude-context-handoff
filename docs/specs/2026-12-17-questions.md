@@ -18,6 +18,9 @@ list of decisions in force.
 - Q6. The `report` tool, which ends every working turn of an orchestrator, names the questions that are still open in its run
   and how to close one that was answered in the chat or no longer matters. Workers don't get this.
 - Q7. The rules for a handoff say that a permission to do one thing ends when that thing is done.
+- Q9. The request for a handoff names the decisions that were already on the list at the last handoff, to be checked for this
+  one by one. If there were ten or more and not one has left, the end of the turn is stopped once to have them checked. On
+  the list that led to this, about 14 of 40 were over, and the rule alone had not removed them.
 - Q8. Questions asked before this change still work: they are shown, answered and sent as before.
 
 ## Design
@@ -27,4 +30,4 @@ decisions looks only at numbered lists: anything smarter would refuse good quest
 
 ## Tests
 
-Unit tests for Q1 to Q5 and Q7, a test of the MCP server for Q6. The existing tests of questions without options cover Q8.
+Unit tests for Q1 to Q5, Q7 and Q9, a test of the MCP server for Q6. The existing tests of questions without options cover Q8.

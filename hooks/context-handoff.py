@@ -68,6 +68,7 @@ SOFT = tokens_env("HANDOFF_SOFT_TOKENS", 400_000)
 URGENT = tokens_env("HANDOFF_URGENT_TOKENS", COMPACT - 50_000)
 INLINE_LIMIT = 9_000  # Claude Code caps injected context at 10,000 characters
 FULL_LOG_LIMIT = 30_000  # a decision log up to this size is read in full at a takeover
+CARRIED_CHECK = 10  # this many decisions carried over with none ended: they are checked once more
 IN_FORCE_LIMIT = 10_000  # characters the list of decisions in force may have
 ENTRY = re.compile(r"^\s{0,3}(?:[-*+]\s+)?(?:\*\*)?(D\d+[a-z]?)\b", re.M)  # "- **D12** ...", "D12. ..."
 # Who an entry names first, before any quote: "user, verbatim: ..." is the user's, "agent: asked the
@@ -250,6 +251,10 @@ def clock(ts):
 def structure(lineage):
     rules = LOG_RULES.format(log=lineage / "decisions.md", in_force=lineage / IN_FORCE,
                              limit=f"{IN_FORCE_LIMIT:,}")
+    carried = listed_ids(read(lineage / IN_FORCE_SEALED)) & listed_ids(read(lineage / IN_FORCE))
+    if carried:
+        rules += (f" On the list since the last handoff or longer: {', '.join(by_number(carried))}. "
+                  "Each is checked now: is what it allowed or aimed at already done?")
     return f"{TEMPLATE}\n\n{rules}"
 
 
@@ -372,6 +377,13 @@ def log_problem(lineage):
             f"force {path} and no new log entry says why. Each goes back on the list (its line "
             f"is in {lineage / IN_FORCE_SEALED}), or a new log entry names it and says why it "
             "no longer binds.")
+    if len(ids_before) >= CARRIED_CHECK and ids_before <= ids:
+        problems.append(
+            f"All {len(ids_before)} decisions that were in force at the last handoff are still on "
+            f"the list {path}: {', '.join(by_number(ids_before))}. Each is checked: is what it "
+            "allowed or aimed at already done, or overtaken by a later one? One new log entry ends "
+            "those (\"no longer in force: D3, D7, done\") and their lines go. Standing rules stay. If "
+            "all of them still bind, the list stays as it is.")
     missing = users_open(text) - ids - gone
     if missing and filled(listed):
         problems.append(
