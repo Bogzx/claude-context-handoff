@@ -1724,7 +1724,7 @@ def cmd_discord(args):
 
 
 def cmd_notify(args):
-    emit("test", args.title, args.body, push=True)
+    emit("test", args.title, args.body, os.environ.get("HERDR_PANE_ID"), push=True)
     return 0
 
 

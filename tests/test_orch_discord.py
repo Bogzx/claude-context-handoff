@@ -140,6 +140,7 @@ class Discord:
         if not rest and method == "PATCH":
             self.channels[channel]["thread_metadata"].update(
                 {k: v for k, v in body.items() if k in ("archived", "locked")})
+            self.channels[channel].update({k: v for k, v in body.items() if k == "name"})
             return 200, self.channels[channel]
         if rest == ["messages"] and method == "GET":
             found = self.messages[channel]
@@ -335,6 +336,12 @@ def ask(box, discord, thread, *argv, text="Merge PR #4?"):
     return discord.sent(thread)[-1]["id"]
 
 
+def loose(discord):
+    """The id of the thread for what belongs to no run."""
+    [found] = [t["id"] for t in discord.threads() if t["name"].endswith((" / w9:p9", " / alerts"))]
+    return found
+
+
 DEPLOY = ("--option", "Wait", "--option", "Deploy it", "--danger", "deploy")
 
 
@@ -476,7 +483,7 @@ def test_a_late_alert_never_enters_the_next_runs_thread(box, discord, thread, mo
 
     new = next(t["id"] for t in discord.threads() if t["name"].endswith("release 7"))
     assert not [m for m in discord.sent(new) if "About release 6?" in m["content"]]
-    told = [m for m in discord.sent(CHANNEL) if "About release 6?" in m["content"]]
+    told = [m for m in discord.sent() if "About release 6?" in m["content"]]
     assert len(told) == (0 if kind == "ask" else 1)  # nobody is left to answer
 
 
@@ -599,11 +606,119 @@ def test_a_workers_alert_goes_to_its_runs_thread(box, discord, thread):  # AC5
     assert "in the worker" in discord.sent(thread)[-1]["content"]
 
 
-def test_an_alert_from_outside_a_run_goes_to_the_channel(box, discord):  # AC5
+def test_an_agent_without_a_run_gets_its_own_thread(box, discord):  # AC26
+    box.agent("w9:p9", "idle", name="docs")
     box.run("ask", "Which branch?", pane="w9:p9")
-    [message] = discord.sent(CHANNEL)
-    assert "Which branch?" in message["content"] and "w9:p9" in message["content"]
-    assert "box1" in message["content"] and discord.threads() == []
+    box.run("ask", "And which tag?", pane="w9:p9")
+    [thread] = discord.threads()
+    assert thread["name"] == "docs / box1 / w9:p9"
+    assert ["Which branch?" in m["content"] or "And which tag?" in m["content"]
+            for m in discord.sent(thread["id"])] == [True, True]
+    assert discord.sent(CHANNEL) == []
+
+
+def test_a_run_that_starts_takes_over_the_thread_of_its_pane(box, discord):  # AC26
+    """An orchestrator asked between two runs: the question stays where the run goes on."""
+    box.run("ask", "Deploy #75?")
+    [before] = [dict(t) for t in discord.threads()]
+    box.start_run(goal="deploy #75")
+    box.poll()
+    [thread] = discord.threads()
+    assert thread["id"] == before["id"] and thread["name"] == "webshop / box1 / deploy #75"
+    discord.say(thread["id"], "yes", reply_to=discord.sent(thread["id"])[0]["id"])
+    discord.say(thread["id"], "how far are you?")
+    box.poll()
+    first, second = [text for _, text in box.prompts()]
+    assert "yes" in first and "how far are you?" in second
+
+
+def test_a_thread_that_cannot_be_renamed_is_still_taken_over(box, discord):  # AC26
+    box.run("ask", "Deploy #75?")
+    discord.status_for = lambda method, path: 500 if method == "PATCH" else None
+    box.start_run()
+    box.poll()
+    box.run("ask", "OK?")
+    [thread] = discord.threads()
+    assert "OK?" in discord.sent(thread["id"])[-1]["content"]
+
+
+def test_a_deleted_thread_is_not_taken_over(box, discord):  # AC5, AC26
+    box.run("ask", "Deploy #75?")
+    del discord.channels[discord.threads()[0]["id"]]
+    box.start_run()
+    box.poll()
+    [thread] = discord.threads()
+    assert thread["name"] == "webshop / box1 / release 6"
+
+
+def test_an_agent_without_a_run_can_be_written_to(box, discord):  # AC14, AC26
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    said = discord.say(loose(discord), "what is it for?")
+    box.poll()
+    [(pane, text)] = box.prompts()
+    assert pane == "w9:p9" and "what is it for?" in text and (said, EYES) in discord.reactions
+
+
+def test_a_bare_number_answers_outside_a_run_too(box, discord):  # AC7, AC26
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", "--option", "main", "--option", "dev", pane="w9:p9")
+    discord.say(loose(discord), "2")
+    box.poll()
+    assert "dev" in box.prompts()[0][1]
+
+
+def test_the_thread_of_an_agent_without_a_run_closes_after_a_quiet_hour(box, discord):  # AC26
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    thread = loose(discord)
+    box.t += 3 * 3600
+    box.poll()
+    assert not discord.channels[thread]["thread_metadata"]["archived"]  # its question is open
+    discord.say(thread, "main", reply_to=discord.sent(thread)[0]["id"])
+    box.poll()
+    box.t += 50 * MINUTE
+    box.poll()
+    assert not discord.channels[thread]["thread_metadata"]["archived"]
+    box.t += 20 * MINUTE
+    box.poll()
+    assert discord.channels[thread]["thread_metadata"]["archived"]
+    assert "Nobody reads" in discord.sent(thread)[-1]["content"]
+    asked = len(discord.requests)
+    box.poll()
+    assert len(discord.requests) == asked  # AC19
+
+
+def test_an_alert_of_no_agent_goes_to_the_machines_thread(box, discord, thread):  # AC27
+    for title in ("Backup not checked", "Disk full"):
+        box.orch.emit("test", title, "look at it", push=True)
+        box.t += 5 * 3600
+    found = loose(discord)
+    assert discord.channels[found]["name"] == "box1 / alerts"
+    assert len(discord.sent(found)) == 2 and discord.sent(CHANNEL) == []
+    said = discord.say(found, "fix it")
+    box.start_run()
+    box.poll()
+    assert box.prompts() == []
+    reply = discord.sent(found)[-1]
+    assert reply["message_reference"]["message_id"] == said and "reaches an agent" in reply["content"]
+
+
+def test_the_machines_thread_alone_needs_no_look(box, discord, thread):  # AC19, AC27
+    box.run("run", "stop")
+    box.poll()
+    box.orch.emit("test", "Disk full", "look at it", push=True)
+    asked = len(discord.requests)
+    box.poll()
+    assert len(discord.requests) == asked
+
+
+def test_a_test_alert_from_an_agents_pane_goes_to_its_thread(box, discord, thread,
+                                                             monkeypatch):  # AC27
+    monkeypatch.setenv("HERDR_PANE_ID", W1)
+    box.enter = lambda: None  # it clears the pane
+    box.run("notify", "Hello", "from the worker")
+    assert "from the worker" in discord.sent(thread)[-1]["content"]
 
 
 @pytest.mark.parametrize("how", ["stopped", "ran out"])
@@ -697,17 +812,27 @@ def test_a_reply_answers_the_question_it_replies_to(box, discord, thread):  # AC
     assert [q["answer"] for q in box.questions()] == ["Merge", None]
 
 
-def test_a_question_from_outside_a_run_is_answered_in_the_channel(box, discord):  # AC7, AC19
+def test_a_question_from_outside_a_run_is_answered_in_its_thread(box, discord):  # AC7, AC19
     box.agent("w9:p9", "idle")
     box.run("ask", "Which branch?", "--option", "main", "--option", "dev", pane="w9:p9")
-    [message] = discord.sent(CHANNEL)
-    discord.say(CHANNEL, "2", reply_to=message["id"])
+    [message] = discord.sent(loose(discord))
+    discord.say(loose(discord), "2", reply_to=message["id"])
     box.poll()
     [(pane, text)] = box.prompts()
     assert pane == "w9:p9" and "dev" in text
-    asked = len(discord.requests)
+
+
+def test_a_question_sent_to_the_channel_before_an_update_is_answered_there(box, discord):  # AC7
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    path = box.root / "discord.json"
+    state = json.loads(path.read_text())
+    [entry] = state["questions"].values()
+    entry.update(channel=CHANNEL, message=discord.add(CHANNEL, BOT, "Which branch?")["id"])
+    path.write_text(json.dumps(dict(state, threads={})))
+    discord.say(CHANNEL, "main", reply_to=entry["message"])
     box.poll()
-    assert len(discord.requests) == asked  # nothing is open any more
+    assert "main" in box.prompts()[0][1]
 
 
 @pytest.mark.parametrize("reply", [True, False])
@@ -715,10 +840,10 @@ def test_an_old_answer_still_counts_after_an_outage(box, discord, reply):  # AC7
     """Only an old status or stray text in the channel is skipped."""
     box.agent("w9:p9", "idle")
     box.run("ask", "Which branch?", pane="w9:p9")
-    asked = discord.sent(CHANNEL)[-1]["id"]
+    asked = discord.sent(loose(discord))[-1]["id"]
     if reply:
         box.poll()
-    discord.say(CHANNEL, "main", reply_to=asked)
+    discord.say(loose(discord), "main", reply_to=asked)
     box.t += 20 * MINUTE
     box.poll()
     assert len(box.prompts()) == 1 and "main" in box.prompts()[0][1]
@@ -737,14 +862,14 @@ def test_a_question_whose_message_is_unknown_is_still_answered(box, discord, thr
     assert len([m for m in discord.sent(thread) if "Merge PR #4?" in m["content"]]) == 1
 
 
-@pytest.mark.parametrize("where", ["a thread", "the channel"])
+@pytest.mark.parametrize("where", ["a thread", "outside a run"])
 def test_status_can_be_the_answer_to_a_question(box, discord, thread, where):  # AC7
     if where == "a thread":
         discord.say(thread, "status", reply_to=ask(box, discord, thread, text="Which command?"))
     else:
         box.agent("w9:p9", "idle")
         box.run("ask", "Which command?", pane="w9:p9")
-        discord.say(CHANNEL, "status", reply_to=discord.sent(CHANNEL)[-1]["id"])
+        discord.say(loose(discord), "status", reply_to=discord.sent(loose(discord))[-1]["id"])
     box.poll()
     assert len(box.prompts()) == 1 and box.prompts()[0][1].endswith(": status")
 
@@ -862,12 +987,14 @@ def test_the_mark_of_the_last_answer_is_made_up_for(box, discord):  # AC10, AC19
     """Nothing else is open by then."""
     box.agent("w9:p9", "idle")
     box.run("ask", "Which branch?", pane="w9:p9")
-    said = discord.say(CHANNEL, "main", reply_to=discord.sent(CHANNEL)[-1]["id"])
+    said = discord.say(loose(discord), "main", reply_to=discord.sent(loose(discord))[-1]["id"])
     discord.status_for = lambda method, path: 500 if method == "PUT" else None
     box.poll()
     discord.status_for = lambda method, path: None
     box.poll()
     assert (said, CHECK) in discord.reactions and len(box.prompts()) == 1
+    box.t += 2 * 3600
+    box.poll()  # closes the thread
     asked = len(discord.requests)
     box.poll()
     assert len(discord.requests) == asked
@@ -876,9 +1003,11 @@ def test_the_mark_of_the_last_answer_is_made_up_for(box, discord):  # AC10, AC19
 def test_a_message_deleted_before_its_mark_is_let_go(box, discord):  # AC19
     box.agent("w9:p9", "idle")
     box.run("ask", "Which branch?", pane="w9:p9")
-    discord.say(CHANNEL, "main", reply_to=discord.sent(CHANNEL)[-1]["id"])
+    discord.say(loose(discord), "main", reply_to=discord.sent(loose(discord))[-1]["id"])
     discord.status_for = lambda method, path: 404 if method == "PUT" else None
     box.poll()
+    box.t += 2 * 3600
+    box.poll()  # closes the thread
     asked = len(discord.requests)
     box.poll()
     assert len(discord.requests) == asked
@@ -1275,7 +1404,7 @@ def test_code_in_a_question_swallows_nothing_of_the_status(box, discord, thread)
 
 def test_an_alert_without_a_pane_keeps_its_text(box, discord, thread):  # AC21
     box.orch.emit("test", "Check", "None: no workers left", push=True)
-    assert "None: no workers left" in discord.sent(CHANNEL)[-1]["content"]
+    assert "None: no workers left" in discord.sent(loose(discord))[-1]["content"]
 
 
 def answer_of(box, discord, thread, last):
@@ -1439,11 +1568,12 @@ def test_a_reply_to_the_other_machines_question_is_left_to_it(two, discord):  # 
     box, other, _ = two
     other.agent("w9:p9", "idle")
     other.run("ask", "Which branch?", "--option", "main", "--option", "dev", pane="w9:p9")
-    question = discord.sent(CHANNEL)[-1]["id"]
-    before = len(discord.sent(CHANNEL))
-    discord.say(CHANNEL, "1", reply_to=question)
+    where = loose(discord)
+    question = discord.sent(where)[-1]["id"]
+    before = len(discord.sent())
+    discord.say(where, "1", reply_to=question)
     box.poll()
-    assert box.prompts() == [] and len(discord.sent(CHANNEL)) == before
+    assert box.prompts() == [] and len(discord.sent()) == before
     other.poll()
     assert "main" in other.prompts()[0][1]
 

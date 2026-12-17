@@ -30,7 +30,16 @@ Sending
 - AC5. A run's thread opens with its first alert or at the first poll that sees the run, whichever comes first, so there is
   always one to write in. A takeover keeps it and a new run gets a new one. When the run ends, the thread says that it is
   over and that nobody reads it any more, and is archived. A thread that the owner deleted is opened
-  again. An alert from outside a run goes to the channel, with machine and pane.
+  again. An alert from outside a run has a thread too (AC26, AC27): no alert goes to the channel itself.
+
+Outside a run
+- AC26. An agent without a run gets a thread named after the agent or its folder, the machine and the pane. It works like a
+  run's: answers, bare numbers and messages reach that agent. If a run starts in the pane, its thread is this one, renamed,
+  so a question asked just before the start stays with the run. Without one it is closed like a run's an hour after the last
+  message in it, once no question in it is open.
+- AC27. An alert of no agent, such as a script's `orch notify`, goes to one thread per machine, "desktop / alerts", which
+  stays. Nothing written there reaches an agent, and the bot says so. `orch notify` in an agent's pane goes to that agent's
+  thread.
 
 Answering
 - AC6. Only messages from the owner's user id count. Everything else is ignored.
@@ -65,7 +74,8 @@ Asking about the orchestrators
 
 Machines
 - AC18. Each machine reads the channel and the threads of its own runs only, so no message is handled twice.
-- AC19. `orch discord poll` makes no request while this machine has no active run and no open question. A timer runs it
+- AC19. `orch discord poll` makes no request while this machine has no active run, no open question and no open
+  thread of an agent without a run. A timer runs it
   every 30 seconds, one at a time.
 
 Reading it on a phone
@@ -171,6 +181,7 @@ Unit and integration tests run against a local fake of Discord's API that record
 | 18, 19 | integration | two machines with one fake; no request without a run or question |
 | 20 | integration | `orch discord check` with everything right, a wrong token, a missing intent, permission, channel or setting |
 | 1, 5, 7, 10 | E2E | `orch ask` as a process, an answer in the fake, `orch discord poll`, the prompt reaches a stub herdr |
+| 26, 27 | integration | a thread without a run: named, answered, taken over by a run, closed; the machine's thread |
 | 10, 21 to 25 | integration | the layout of each kind, a long text, a table, a name with Markdown, a late reply in own words |
 | 13, 14, 15 | E2E | two runs, a message in one thread, the answer in the same thread |
 
