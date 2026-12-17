@@ -92,7 +92,7 @@ Reading it on a phone
 - AC25. A thread's name holds the goal up to its first comma, bracket, semicolon or full stop, at most 50 characters.
 
 Setting it up
-- AC20. Someone who has never seen the repo can set the bot up from the README alone: creating the bot, its intent and
+- AC20. Someone who has never seen the repo can set the bot up from `docs/discord.md` alone: creating the bot, its intent and
   permissions, the three settings, a check that names what is missing (`orch discord check`), and how to turn it off.
   Nothing in the repo names this owner's machines, server or ids.
 
