@@ -1149,6 +1149,7 @@ TWO = ("--option", "Yes", "--option", "No")
     ("1) Deploy #75? 2) Pay for Workers?", TWO, "one decision"),
     ("Two things.\n(1) is staging right\n(2) may it go live?", TWO, "one decision"),
     ("2) Deploy #75?\n3) Pay for Workers?", TWO, "one decision"),
+    ("1. Deploy #75?\n1. Pay for Workers?", TWO, "one decision"),
     ("For today:\n1. deploy\n2. announce", TWO, "one decision"),
     ("Heads-up (no answer needed): production step now", TWO, "orch notify"),
     ("Heads up: production step now", TWO, "orch notify"),

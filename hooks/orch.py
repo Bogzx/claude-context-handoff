@@ -624,7 +624,8 @@ def check_question(text, options):
         die("that isn't a question: send it with `orch notify \"<title>\" \"<text>\"`, which goes to "
             "the same Discord thread and stays open nowhere")
     points = [int(n) for n in re.findall(r"(?:^|(?<=\s))\(?(\d{1,2})[.)]\s", text)]
-    if any(b == a + 1 for a, b in zip(points, points[1:])):
+    lines = re.findall(r"^\s*\(?\d{1,2}[.)]\s", text, re.M)
+    if len(lines) > 1 or any(b == a + 1 for a, b in zip(points, points[1:])):
         die("one decision per question: ask each point of the list with its own `orch ask`, the "
             "most urgent first")
     if len(text) > QUESTION_CHARS:
