@@ -54,6 +54,7 @@ BLOCKED_GRACE = 10 * 60  # a dialog left this long
 MISSING_GRACE = 5 * 60  # a pane without its agent (a takeover takes about a minute)
 LONG_WAIT = 90 * 60  # idle with background tasks this long: a stuck or forgotten job
 ORCH_NO_WAKE = 5 * 60  # orchestrator idle with nothing that can wake it
+QUESTION_CHARS = 600  # in a question to the owner: what Discord shows of it
 ORCH_SILENT = 60 * 60  # orchestrator idle this long whatever it waits on
 STOP_OVER = 5 * 60  # a stopped lead seen going on this long: one pass can misread its pane
 NUDGE_EVERY = 15 * 60
@@ -616,6 +617,23 @@ def check_evidence(evidence, rule):
         die(f"rule {rule!r} isn't a decision id like D27")
 
 
+def check_question(text, options):
+    """Refuse what the owner couldn't answer with a few words from a phone."""
+    if re.search(r"\bheads[- ]up\b|\bno (answer|reply|response) (is )?(needed|required)\b", text,
+                 re.I):
+        die("that isn't a question: send it with `orch notify \"<title>\" \"<text>\"`, which goes to "
+            "the same Discord thread and stays open nowhere")
+    if re.search(r"(?:^|\s)\(?1[.)]\s.*\s\(?2[.)]\s", text, re.S):
+        die("one decision per question: ask each point of the list with its own `orch ask`, the "
+            "most urgent first")
+    if len(text) > QUESTION_CHARS:
+        die(f"the question has {len(text)} characters, and Discord shows {QUESTION_CHARS}: keep what "
+            "the owner needs to decide, and your recommendation")
+    if len(options) < 2:
+        die("a question needs at least two options (--option), such as \"Done\" and \"Not now\" for "
+            "something only the owner can do; the owner can still answer in other words")
+
+
 def ask(pane, text, options=(), default=None, by=None, evidence=(), rule=None):
     """Log a question for the owner in the pane's run and events.jsonl and push it; returns its
     id. options: [{"label", "danger"}], the answers the owner can pick.
@@ -664,6 +682,7 @@ def cmd_ask(args):
         evidence = [json.loads(e) for e in args.evidence or []]
     except ValueError as e:
         die(f"--evidence takes JSON: {e}")
+    check_question(args.text, args.options or [])
     qid = ask(orchestrator(args), args.text, args.options or [], args.default, args.by, evidence,
               args.rule)
     print(f"sent to the owner as {qid}; keep the rest of the fleet working while you wait for the "
@@ -1752,7 +1771,8 @@ def main(argv=None):
             k.add_argument("--until", help="when the standby ends (default: its next task)")
         k.set_defaults(func=cmd_park, action=name)
 
-    a = sub.add_parser("ask", help="send the owner a question (logged and pushed)")
+    a = sub.add_parser("ask", help="send the owner a question: one decision, at least "
+                                    "two options (logged and pushed)")
     a.add_argument("text")
     a.add_argument("--option", action=OptionAction, dest="options", metavar="LABEL",
                    help="an answer the owner can pick (repeatable)")
@@ -1853,7 +1873,8 @@ def main(argv=None):
     dc.add_argument("event", nargs="?", help="send: the event, as JSON")
     dc.set_defaults(func=cmd_discord)
 
-    n = sub.add_parser("notify", help="send a test alert through the notify command")
+    n = sub.add_parser("notify", help="send the owner a notice that needs no answer, or a "
+                                       "test alert")
     n.add_argument("title")
     n.add_argument("body")
     n.set_defaults(func=cmd_notify)

@@ -256,7 +256,7 @@ the whole fleet overnight (11.8 h), and "today's work is done" with three worker
 | `orch run start --until 09:00 --goal "..." --workers w17:pB7=builder,...` | Registers the run of the orchestrator in this pane (`--until` takes `HH:MM`, `YYYY-MM-DD HH:MM` or `+4h`). `run set`, `run stop` and `run show` change, end or show it. |
 | `orch wait` | The orchestrator's one background watcher. It returns when a worker's turn ended with nothing left running, a worker is blocked at a dialog, a pane lost its agent (3 min), a worker has waited 90 min on its own job, a `--check '<cmd>'` exits 0, or after the 30 min heartbeat. It prints one line per worker. An event is reported once: the next wait doesn't repeat it (`--reset` does). |
 | `orch park <pane> --reason "..." [--until HH:MM]` | Standby with a reason. It ends at the worker's next turn end or at `--until`. `orch unpark` ends it. |
-| `orch ask "<question>" [--option "Deploy" --danger deploy --option "Not yet"]` | Logs a question for the owner in the run and alerts the owner, with an id and the options. `--danger` (`none`, `deploy`, `prod`, `destructive`) applies to the option before it. `--default "<option>" --by <time>` says what you go ahead with: see below. `--evidence '<json>'` (repeatable) says what backs the question: `{"kind": "pr", "label": "#12 checks 14/14", "pane": "w1:p2", "tab": "diff", "ok": true}`, with `kind` `pr`, `branch`, `files` or `tests`, `tab` `report` or `diff`, and only `kind` and `label` required. `--rule D27` names the owner rule it touches. |
+| `orch ask "<question>" [--option "Deploy" --danger deploy --option "Not yet"]` | Logs a question for the owner in the run and alerts the owner, with an id and the options. It takes one decision, at least two options and at most 600 characters, so it can be answered from a phone. `--danger` (`none`, `deploy`, `prod`, `destructive`) applies to the option before it. `--default "<option>" --by <time>` says what you go ahead with: see below. `--evidence '<json>'` (repeatable) says what backs the question: `{"kind": "pr", "label": "#12 checks 14/14", "pane": "w1:p2", "tab": "diff", "ok": true}`, with `kind` `pr`, `branch`, `files` or `tests`, `tab` `report` or `diff`, and only `kind` and `label` required. `--rule D27` names the owner rule it touches. |
 | `orch answer <id> "<text>"` | Records the owner's answer and prompts the agent that asked. Run in the pane that asked, it only records: an agent closes a question this way when the owner answers in its chat. An answered question can't be answered again. |
 | `orch status [--json]`, `orch last <pane>` | The fleet with the run's open questions, and a worker's last message and background tasks. `--json` also has each agent's latest report and account, and pending account switches. |
 | `orch account [<pane> <N>] [--now \| --when-idle \| --at-handoff]`, `orch account --default N`, `orch account --name N NAME` | Which Claude account (`claude-acc N`) an agent runs on, and moving it to another one (see Accounts). |
@@ -313,7 +313,7 @@ plus the fields of its kind:
 The alerts for the owner also raise a herdr notification and run the notify command, if there is one:
 `$ORCH_NOTIFY_CMD`, else an executable `~/.claude/handoffs/notify`. It is called as `<command> <title> <body>` with
 `ORCH_EVENT_KIND` set and the whole event as JSON in `ORCH_EVENT`.
-`orch notify <title> <body>` sends a test.
+`orch notify <title> <body>` sends a notice that needs no answer, or a test.
 
 ### Discord
 
@@ -382,7 +382,7 @@ twice in a row.
 For the orchestrator's CLAUDE.md:
 
 > End each working turn with the orch `report` tool: a one-line summary, your state and who you are waiting on.
-> Ask the owner with `orch ask --option ...` and keep working.
+> Ask the owner with `orch ask "<one decision>" --option ... --option ...` and keep working.
 
 ### Accounts
 

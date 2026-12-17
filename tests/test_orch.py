@@ -48,6 +48,9 @@ class World:
                 callback()
 
     def run(self, *argv):
+        if argv[0] == "ask" and len(argv) == 2:  # one from before `orch ask` wanted options
+            print(f"sent to the owner as {self.orch.ask(BOSS, argv[1])}")
+            return 0
         return self.orch.main(["--orch", BOSS, *argv])
 
     def events(self):
@@ -1036,10 +1039,10 @@ def test_ask_pushes_the_question_and_logs_it(world, tmp_path, monkeypatch, capsy
     pushed = push_log(tmp_path, monkeypatch)
     start_run(world)
 
-    world.run("ask", "OK to deploy main 0892241c to prod?")
+    world.run("ask", "OK to deploy main 0892241c to prod?", "--option", "Yes", "--option", "No")
 
     [alert] = pushed()
-    assert alert[0] == "ask" and alert[2] == "OK to deploy main 0892241c to prod?"
+    assert alert[0] == "ask" and alert[2].startswith("OK to deploy main 0892241c to prod?")
     run = json.loads((world.root / "runs" / "w1-p0.json").read_text())
     assert run["questions"][0]["text"] == "OK to deploy main 0892241c to prod?"
     assert "keep the rest of the fleet working" in capsys.readouterr().out
@@ -1098,7 +1101,7 @@ def test_ask_keeps_what_backs_the_question_and_the_rule_it_touches(world, tmp_pa
     pushed = event_log(tmp_path, monkeypatch)
     start_run(world)
 
-    world.run("ask", "Merge?", "--option", "Merge", "--evidence", json.dumps(CHIP),
+    world.run("ask", "Merge?", "--option", "Merge", "--option", "Wait", "--evidence", json.dumps(CHIP),
               "--evidence", '{"kind": "pr", "label": "#12"}', "--rule", "D27")
 
     [q] = json.loads((world.root / "runs" / "w1-p0.json").read_text())["questions"]
@@ -1130,10 +1133,40 @@ def test_a_question_outside_a_run_keeps_them_too(world):
 def test_ask_refuses_what_the_app_could_not_show(world, capsys, flags, why):
     start_run(world)
     with pytest.raises(SystemExit):
-        world.run("ask", "Merge?", *flags)
+        world.run("ask", "Merge?", "--option", "Merge", "--option", "Wait", *flags)
     assert why in capsys.readouterr().err
     run = json.loads((world.root / "runs" / "w1-p0.json").read_text())
     assert not run.get("questions")  # nothing was asked
+
+
+TWO = ("--option", "Yes", "--option", "No")
+
+
+@pytest.mark.parametrize(("text", "options", "why"), [
+    ("Which branch?", (), "two options"),
+    ("Merge?", ("--option", "Yes"), "two options"),
+    ("x" * 601, TWO, "600"),
+    ("1) Deploy #75? 2) Pay for Workers?", TWO, "one decision"),
+    ("Two things.\n(1) is staging right\n(2) may it go live?", TWO, "one decision"),
+    ("For today:\n1. deploy\n2. announce", TWO, "one decision"),
+    ("Heads-up (no answer needed): production step now", TWO, "orch notify"),
+    ("Heads up: production step now", TWO, "orch notify"),
+    ("Production step now. No reply needed.", TWO, "orch notify")])
+def test_ask_refuses_what_the_owner_could_not_answer(world, capsys, text, options, why):  # Q1 to Q5
+    start_run(world)
+    with pytest.raises(SystemExit):
+        world.orch.main(["--orch", BOSS, "ask", text, *options])
+    assert why in capsys.readouterr().err
+    run = json.loads((world.root / "runs" / "w1-p0.json").read_text())
+    assert not run.get("questions") and not [e for e in world.events() if e["kind"] == "ask"]
+
+
+@pytest.mark.parametrize("text", [
+    "x" * 600, "Move to Python 3.1 or 3.2 now?", "Release 2.1? It has 1) fixes only.",
+    "Merge #1 (2 files)?"])
+def test_ask_takes_one_decision(world, text):  # Q2, Q3
+    start_run(world)
+    assert world.run("ask", text, *TWO) == 0
 
 
 def test_danger_needs_an_option_before_it(world):

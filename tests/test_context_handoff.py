@@ -118,6 +118,11 @@ def write_handoff(lineage, text="STATE\n"):
     os.utime(handoff, (later, later))
 
 
+def test_the_rules_end_a_permission_that_was_used(hook, tmp_path):  # Q7 of the questions spec
+    rules = hook.structure(tmp_path)
+    assert "A permission to do one thing" in rules and "ends when that thing is done" in rules
+
+
 def test_soft_notice_creates_a_lineage_with_a_sealed_log(hook, run):
     out = run("PostToolUse", tokens=450_000)
 

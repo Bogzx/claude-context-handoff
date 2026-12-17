@@ -127,7 +127,9 @@ The decisions that still bind are listed in {in_force}, which the next agent rea
 the older log. It is edited in place, not rewritten from memory: a line per decision, "D12 \
 (user): what it says", that can be followed without opening the log; the user's standing rules \
 come first. Every line starts with its D-number, so a rule that has none gets a log entry first. \
-Every decision of the user is on the list until a log entry ends it. A line leaves the list \
+Every decision of the user is on the list until a log entry ends it. A permission to do one \
+thing (a merge, a deploy, a purchase) or a goal ends when that thing is done: the handoff is when \
+each line is checked for it, and one new entry ends all that are over. A line leaves the list \
 only when its decision was replaced or no longer affects the remaining work, and a new log entry \
 says so ("no longer in force: D3, D7, because ...", or "Replaces D3: ..."). \
 The list stays under {limit} characters."""
