@@ -485,8 +485,8 @@ def test_a_late_alert_never_enters_the_next_runs_thread(box, discord, thread, mo
     assert not [m for m in discord.sent(new) if "About release 6?" in m["content"]]
     told = [m for m in discord.sent() if "About release 6?" in m["content"]]
     assert len(told) == (0 if kind == "ask" else 1)  # nobody is left to answer
-    assert {t["name"] for t in discord.threads()} - {"box1 / alerts"} == {
-        "webshop / box1 / release 6", "webshop / box1 / release 7"}
+    assert len(discord.threads()) == (2 if kind == "ask" else 3)
+    assert told == ([] if kind == "ask" else discord.sent(loose(discord)))
 
 
 def test_a_question_that_could_not_be_sent_is_sent_later_once(box, discord, thread):  # AC3
@@ -740,6 +740,48 @@ def test_a_message_at_the_end_of_the_quiet_hour_still_arrives(box, discord):  # 
     assert not discord.channels[thread]["thread_metadata"]["archived"]
 
 
+def test_a_thread_that_could_not_be_read_is_not_closed(box, discord):  # AC26
+    thread = quiet_thread(box, discord)
+    box.t += 59 * MINUTE
+    discord.say(thread, "check the logs too")
+    box.t += 2 * MINUTE
+    discord.status_for = lambda method, path: 500 if method == "GET" else None
+    box.poll()
+    discord.status_for = lambda method, path: None
+    box.poll()
+    assert "check the logs too" in box.prompts()[-1][1]
+
+
+def test_an_open_question_survives_its_deleted_thread(box, discord):  # AC5, AC26
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", "--option", "main", "--option", "dev", pane="w9:p9")
+    del discord.channels[loose(discord)]
+    box.poll()
+    thread = loose(discord)
+    assert "Which branch?" in discord.sent(thread)[-1]["content"]
+    discord.say(thread, "2")
+    box.poll()
+    assert "dev" in box.prompts()[0][1]
+
+
+def test_a_message_delivered_late_still_gets_its_answer(box, discord):  # AC15, AC26
+    thread = quiet_thread(box, discord)
+    box.agent("w9:p9", "blocked")
+    discord.say(thread, "how far are you?")
+    box.poll()
+    box.t += 23 * 3600 + 55 * MINUTE
+    box.agent("w9:p9", "idle")
+    box.poll()
+    box.transcript("w9:p9", {"type": "user", "message": {"content": delivered(box)}})
+    box.t += 10 * MINUTE
+    box.turn_end("w9:p9", "Half way.")
+    box.agent("w9:p9", "working")
+    box.poll()  # a day after the owner wrote it
+    box.agent("w9:p9", "idle")
+    box.poll()
+    assert discord.sent(thread)[-1]["content"] == "Half way."
+
+
 def test_a_message_that_waits_keeps_the_thread_open_for_a_day(box, discord):  # AC26
     thread = quiet_thread(box, discord)
     box.agent("w9:p9", "blocked")
@@ -819,6 +861,9 @@ def test_an_alert_of_no_agent_goes_to_the_machines_thread(box, discord, thread):
     assert box.prompts() == []
     reply = discord.sent(found)[-1]
     assert reply["message_reference"]["message_id"] == said and "reaches an agent" in reply["content"]
+    box.t += 5 * 3600
+    box.poll()
+    assert not discord.channels[found]["thread_metadata"]["archived"]
 
 
 def test_the_machines_thread_alone_needs_no_look(box, discord, thread):  # AC19, AC27

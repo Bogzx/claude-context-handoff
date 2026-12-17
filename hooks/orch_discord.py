@@ -163,6 +163,11 @@ def snowflake(ts):
     return str(max(int(ts * 1000) - EPOCH_MS, 0) << 22)
 
 
+def written(mid):
+    """When the message with this id was written."""
+    return ((int(mid) >> 22) + EPOCH_MS) / 1000
+
+
 def failed(cfg, error, pane=None):
     orch.emit("discord-failed", "Discord failed", str(error).replace(cfg["token"], "***"), pane)
 
@@ -428,10 +433,13 @@ def resend(cfg, run):
     for q in run.get("questions") or []:
         if (q.get("id") and q["id"] not in known and not q.get("answered")
                 and RESEND < orch.now() - q["time"] < RESEND_FOR):
-            pane = q.get("pane") or run["orchestrator"]
-            send_once(cfg, dict(q, kind="ask", pane=pane, run=run_key(run), body=q["text"],
-                                question=q["text"],
-                                title=f"Question from {pane} on {cfg['machine']}"))
+            send_question(cfg, q, q.get("pane") or run["orchestrator"], run_key(run))
+
+
+def send_question(cfg, q, pane, key=None):
+    """One that orch has kept. key: its run's."""
+    send_once(cfg, dict(q, kind="ask", pane=pane, run=key, body=q["text"], question=q["text"],
+                        title=f"Question from {pane} on {cfg['machine']}"))
 
 
 # --- what the owner wrote ---------------------------------------------------------------------
@@ -559,7 +567,13 @@ def read_source(cfg, tid, key, channel, ended=False):
         except DiscordError as e:
             if tid == cfg["channel"] or e.code != 404:
                 raise
-            return forget(key, tid)  # deleted: the next alert or look opens another
+            # Deleted: the next alert or look opens another, and a run's open questions are sent
+            # there (resend). Those from outside a run are sent again here.
+            lost = [orch.find_question(q) for q in open_questions(key, tid, read())]
+            forget(key, tid)
+            for q in (q for run, q in lost if not run):
+                send_question(cfg, q, q["pane"])
+            return
         page = sorted(page or [], key=lambda m: int(m["id"]))
         if not page:
             return
@@ -843,9 +857,10 @@ def close_loose(cfg, key):
 
 def in_use(state, key, thread):
     """Whether a loose thread is still read. The machine's alerts stay, and are never closed."""
-    since = int(snowflake(orch.now() - WAIT_FOR))
+    since = orch.now() - WAIT_FOR
     return (key == ALERTS or orch.now() - thread.get("used", 0) < QUIET
-            or any(e["where"] == thread["id"] and int(e["id"]) > since for e in state["inbox"])
+            or any(e["where"] == thread["id"] and max(e.get("at") or 0, written(e["id"])) > since
+                   for e in state["inbox"])
             or bool(open_questions(key, thread["id"], state)))
 
 
@@ -880,11 +895,17 @@ def poll(cfg):
             sources.append((cfg["channel"], None, True))
         for run in runs.values():  # first: what is read next can be their answer
             attempt(errors, resend, cfg, run)
+        unread = set()
         for tid, key, channel in sources:
+            before = len(errors)
             attempt(errors, read_source, cfg, tid, key, channel, key in over)
+            if len(errors) > before:
+                unread.add(tid)
         settle(cfg, over, errors)
         state = read()
         for key, e in state["threads"].items():
+            if e["id"] in unread:
+                continue  # something of the owner's can be in it
             if is_loose(key):
                 attempt(errors, close_loose, cfg, key)
             elif key in over and not any(x["where"] == e["id"] for x in state["inbox"]):
