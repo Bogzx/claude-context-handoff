@@ -327,7 +327,8 @@ goal. Its questions and problems appear there, and what you write there goes to 
 | anything else in a thread | that orchestrator gets it as a message, and its answer comes back in the thread. It approves no deploy, production write or deletion |
 | `status` in a thread, or in the channel | that run with its workers, or every run. No agent is interrupted |
 
-A question asked outside a run goes to the channel, where you reply to it. While nothing runs and nothing is open, Discord
+An agent that isn't in a run gets a thread of its own when it asks something, and a script's `orch notify` goes to a thread
+called "<machine> / alerts", so no alert lands in the channel itself. While nothing runs and nothing is open, Discord
 isn't contacted at all.
 
 To set it up, about five minutes:

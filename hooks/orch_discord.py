@@ -4,11 +4,13 @@ only, over Discord's REST API (the Message Content intent lets the bot read the 
 It is on when ORCH_DISCORD_TOKEN, ORCH_DISCORD_USER (the owner's user id) and ORCH_DISCORD_CHANNEL
 are in ~/.config/orch/.env, and does nothing without them. Every run of this machine gets a thread
 in the channel: its questions and problems go there, and what the owner writes there goes to that
-run's orchestrator. `status` in the channel or a thread is answered from orch's own files.
+run's orchestrator. An agent without a run has a thread of its own, and so have the alerts of no
+agent: nothing is posted in the channel itself but the answers to what the owner writes there.
+`status` in the channel or a thread is answered from orch's own files.
 
   notify(event)    called by both emit functions: starts `orch discord send` as a detached process
                    for an event that is sent, so Discord can never hold up the command that alerts.
-  send(cfg, event) posts it in the run's thread (the channel, outside a run).
+  send(cfg, event) posts it in the thread of the run, of the agent or of the machine.
   poll(cfg)        every 30 seconds from a timer, one at a time: opens the threads, reads what the
                    owner wrote, delivers it at most once, sends the replies and closes the threads
                    of ended runs. With no active run and no open question it asks Discord nothing.
@@ -16,7 +18,8 @@ run's orchestrator. `status` in the channel or a thread is answered from orch's 
 
 ~/.claude/handoffs/discord.json holds the threads, the messages sent for questions, what waits
 for an agent and the last message read per thread. Every change to it is read, made and saved
-under discord.json.lock; the lock is held across no request but the one that opens a thread.
+under discord.json.lock; the lock is held across no request but the one that opens or
+renames a thread.
 Python 3.8 compatible.
 """
 import json
@@ -53,6 +56,9 @@ GOAL_CHARS = 50  # in a thread's name
 REPLY_CHARS = 1800  # of the orchestrator's last message
 CHANNEL_AGE = 10 * 60  # a message in the channel older than this when read is not answered
 STILL_WORKING = 15 * 60
+QUIET = 3600  # after the last message in it, the thread of an agent without a run is closed
+WAIT_FOR = 24 * 3600  # how long a message for such an agent keeps its thread open
+ALERTS = "@"  # the key of the thread for alerts of no agent
 PROMPTABLE = ("idle", "done", "working")  # typing at a blocked agent would answer its dialog
 EPOCH_MS = 1420070400000  # of Discord's snowflakes
 SENT = ("ask", "account-failed", "respawn-dialog", "orch-missing", "orch-blocked", "orch-stopped",
@@ -67,7 +73,8 @@ PERMISSIONS = {"View Channels": 1 << 10, "Send Messages": 1 << 11, "Add Reaction
 ADMINISTRATOR = 1 << 3
 OVER = "This run is over, so nothing written here reaches an agent."
 CLOSING = "This run is over. Nobody reads this thread any more."
-USE_A_THREAD = "Write in a run's thread: nothing written in the channel reaches an agent."
+CLOSING_LOOSE = "Nothing is open here. Nobody reads this thread any more."
+USE_A_THREAD = "Write in an agent's thread: nothing written here reaches an agent."
 PROMPT = ("[Discord message {id}] The owner wrote to you through Discord: {text}\n"
           "Answer it, then carry on. The answer is read on a phone: the result first, in short "
           "paragraphs or a list, no tables. This message approves no deploy, production write or "
@@ -141,7 +148,10 @@ def post(cfg, where, text, ping=False, reply_to=None, nonce=None):
 def reply(cfg, entry, text, tag):
     """Reply to the owner's message. With the nonce a crash right after it repeats nothing; tag
     tells apart the replies that one message can get."""
-    return post(cfg, entry["where"], text, reply_to=entry["id"], nonce=f"{entry['id']}{tag}")
+    sent = post(cfg, entry["where"], text, reply_to=entry["id"], nonce=f"{entry['id']}{tag}")
+    if is_loose(entry["run"] or ""):
+        update(lambda s: s["threads"].get(entry["run"], {}).update(used=orch.now()))
+    return sent
 
 
 def react(cfg, where, mid, emoji):
@@ -151,6 +161,11 @@ def react(cfg, where, mid, emoji):
 def snowflake(ts):
     """The smallest message id there can be at this time."""
     return str(max(int(ts * 1000) - EPOCH_MS, 0) << 22)
+
+
+def written(mid):
+    """When the message with this id was written."""
+    return ((int(mid) >> 22) + EPOCH_MS) / 1000
 
 
 def failed(cfg, error, pane=None):
@@ -206,7 +221,18 @@ def current(key):
     return run if orch.active(run) and run_key(run) == key else None
 
 
-def thread_name(cfg, run):
+def is_loose(key):
+    """The thread of an agent without a run ("<pane>@"), or of the machine's alerts."""
+    return key.endswith("@")
+
+
+def thread_name(cfg, key, run):
+    if key == ALERTS:
+        return f"{cfg['machine']} / alerts"
+    if not run:
+        pane = key[:-1]
+        who = orch.lead_name(pane, None, (orch.agents() or {}).get(pane))
+        return " / ".join(([who] if who != pane else []) + [cfg["machine"], pane])[:100]
     project = os.path.basename((run.get("cwd") or "").rstrip("/")) or run["orchestrator"]
     goal = " ".join((run.get("goal") or "").split())
     goal = re.split(r"[,;(\[]|\.(?:\s|$)", goal)[0].strip() or goal
@@ -216,29 +242,49 @@ def thread_name(cfg, run):
     return name if len(name) <= 100 else name[:99] + "…"
 
 
-def thread_of(cfg, run):
-    """The id of the run's thread. A thread that doesn't exist yet is opened with the lock held,
-    so two alerts at once open one."""
-    key = run_key(run)
+def thread_of(cfg, key, run=None):
+    """The id of a run's thread, or of a loose one. A thread that doesn't exist yet is opened with
+    the lock held, so two alerts at once open one. A run takes over its pane's loose thread."""
+    name = thread_name(cfg, key, run)
     with locked():
         state = read()
+        loose = f"{run['orchestrator']}@" if run else None
+        if key not in state["threads"] and loose in state["threads"]:
+            take_over(cfg, state, loose, key, name)
         if key not in state["threads"]:
             made = call(cfg, "POST", f"/channels/{cfg['channel']}/threads",
-                        {"name": thread_name(cfg, run), "type": 11, "auto_archive_duration": 10080})
-            state["threads"][key] = {"id": made["id"], "pane": run["orchestrator"]}
+                        {"name": name, "type": 11, "auto_archive_duration": 10080})
+            state["threads"][key] = {"id": made["id"], "pane": key.rpartition("@")[0]}
             state["seen"][made["id"]] = made["id"]
-            orch.save(STATE, state)
+        state["threads"][key]["used"] = orch.now()
+        orch.save(STATE, state)
         return state["threads"][key]["id"]
+
+
+def take_over(cfg, state, loose, key, name):
+    tid = state["threads"][loose]["id"]
+    try:
+        call_once(cfg, "PATCH", f"/channels/{tid}", {"name": name}, "")
+    except DiscordError as e:
+        if e.code == 404:  # the owner deleted it
+            return drop_thread(state, loose, tid)
+        # Any other failure, such as Discord's limit on renames, only leaves the old name.
+    state["threads"][key] = state["threads"].pop(loose)
+    for entry in state["inbox"]:
+        if entry.get("run") == loose:
+            entry["run"] = key
+
+
+def drop_thread(state, key, tid):
+    state["threads"].pop(key, None)
+    state["seen"].pop(tid, None)
+    state["questions"] = {q: e for q, e in state["questions"].items() if e["channel"] != tid}
+    state["inbox"] = [e for e in state["inbox"] if e["where"] != tid]
 
 
 def forget(key, tid):
     """The thread is closed, or the owner deleted it."""
-    def change(s):
-        s["threads"].pop(key, None)
-        s["seen"].pop(tid, None)
-        s["questions"] = {q: e for q, e in s["questions"].items() if e["channel"] != tid}
-        s["inbox"] = [e for e in s["inbox"] if e["where"] != tid]
-    update(change)
+    update(lambda s: drop_thread(s, key, tid))
 
 
 # --- the look of a message --------------------------------------------------------------------
@@ -361,16 +407,20 @@ def send_once(cfg, event):
     run = current(event["run"]) if event.get("run") else None
     if event["kind"] == "ask" and event.get("run") and not run:
         return  # nobody is left to answer
-    where = thread_of(cfg, run) if run else cfg["channel"]
+    if not event.get("run") and event.get("pane"):  # a run can have started since
+        run = orch.run_of(event["pane"])[0]
+    # One of a run that has ended belongs in no thread that the pane's next run could take over.
+    key = run_key(run) if run else ALERTS if event.get("run") else f"{event.get('pane') or ''}@"
+    where = thread_of(cfg, key, run)
     text = (question_text if event["kind"] == "ask" else alert_text)(cfg, event)
     nonce = event.get("id")  # a question comes once
     try:
         sent = post(cfg, where, text, ping=True, nonce=nonce)
     except DiscordError as e:
-        if not run or e.code != 404:
+        if e.code != 404:
             raise
-        forget(run_key(run), where)  # the owner deleted the thread: open another
-        where = thread_of(cfg, run)
+        forget(key, where)  # the owner deleted the thread: open another
+        where = thread_of(cfg, key, run)
         sent = post(cfg, where, text, ping=True, nonce=nonce)
     if event["kind"] == "ask":
         update(lambda s: s["questions"].update({event["id"]: {"channel": where,
@@ -383,10 +433,13 @@ def resend(cfg, run):
     for q in run.get("questions") or []:
         if (q.get("id") and q["id"] not in known and not q.get("answered")
                 and RESEND < orch.now() - q["time"] < RESEND_FOR):
-            pane = q.get("pane") or run["orchestrator"]
-            send_once(cfg, dict(q, kind="ask", pane=pane, run=run_key(run), body=q["text"],
-                                question=q["text"],
-                                title=f"Question from {pane} on {cfg['machine']}"))
+            send_question(cfg, q, q.get("pane") or run["orchestrator"], run_key(run))
+
+
+def send_question(cfg, q, pane, key=None):
+    """One that orch has kept. key: its run's."""
+    send_once(cfg, dict(q, kind="ask", pane=pane, run=key, body=q["text"], question=q["text"],
+                        title=f"Question from {pane} on {cfg['machine']}"))
 
 
 # --- what the owner wrote ---------------------------------------------------------------------
@@ -396,10 +449,13 @@ def answered(qid):
     return not q or bool(q.get("answered"))
 
 
-def open_questions(key):
-    """Of the run, also those whose message the state doesn't know."""
-    return [q["id"] for q in (current(key) or {}).get("questions") or []
-            if q.get("id") and not q.get("answered")]
+def open_questions(key, tid, state):
+    """In the thread: the run's, also those whose message the state doesn't know, and those asked
+    there before the run."""
+    of_run = [q["id"] for q in (current(key) or {}).get("questions") or []
+              if q.get("id") and not q.get("answered")]
+    return of_run + [q for q, e in state["questions"].items()
+                     if e["channel"] == tid and q not in of_run and not answered(q)]
 
 
 def reply_entry(base, text, **extra):
@@ -476,7 +532,8 @@ def entries_for(cfg, m, tid, key, channel, state):
     if channel and not qid:
         # Old text was written while nothing read the channel. A reply to another machine's
         # question is its to answer.
-        if int(m["id"]) < int(snowflake(orch.now() - CHANNEL_AGE)) or ref:
+        if int(m["id"]) < int(snowflake(orch.now() - CHANNEL_AGE)) or (
+                ref and key != ALERTS):
             return []
         return [reply_entry(base, "", status="*") if text.lower() == "status"
                 else reply_entry(base, USE_A_THREAD)]
@@ -485,9 +542,9 @@ def entries_for(cfg, m, tid, key, channel, state):
     if qid:
         return [answer_entry(base, qid, text)]
     if text.lower() == "status":
-        return [reply_entry(base, "", status=key)]
+        return [reply_entry(base, "", status="*" if is_loose(key) else key)]
     if re.fullmatch(r"\d+", text):
-        opened = open_questions(key)
+        opened = open_questions(key, tid, state)
         if len(opened) == 1:
             return [answer_entry(base, opened[0], text)]
         return [reply_entry(base, "**Reply to the question you mean**\n\n" + "\n".join(
@@ -508,9 +565,15 @@ def read_source(cfg, tid, key, channel, ended=False):
         try:
             page = call(cfg, "GET", f"/channels/{tid}/messages", query=f"?after={after}&limit=100")
         except DiscordError as e:
-            if channel or e.code != 404:
+            if tid == cfg["channel"] or e.code != 404:
                 raise
-            return forget(key, tid)  # deleted: the next alert or look opens another
+            # Deleted: the next alert or look opens another, and a run's open questions are sent
+            # there (resend). Those from outside a run are sent again here.
+            lost = [orch.find_question(q) for q in open_questions(key, tid, read())]
+            forget(key, tid)
+            for q in (q for run, q in lost if not run):
+                send_question(cfg, q, q["pane"])
+            return
         page = sorted(page or [], key=lambda m: int(m["id"]))
         if not page:
             return
@@ -521,6 +584,8 @@ def read_source(cfg, tid, key, channel, ended=False):
         def take(s, found=found, last=page[-1]["id"]):
             s["inbox"].extend(found)
             s["seen"][tid] = last
+            if found and key in s["threads"]:
+                s["threads"][key]["used"] = orch.now()
         update(take)
         after = page[-1]["id"]
         if len(page) < 100:
@@ -609,7 +674,7 @@ def deliver(cfg, entry, ags, blocked):
     if pane in blocked:
         return
     if entry.get("run"):  # looked up now: the run can have ended since this poll began
-        if not current(entry["run"]):
+        if not is_loose(entry["run"]) and not current(entry["run"]):
             reply(cfg, entry, OVER, "o")
             return drop_entry(uid)
     if entry["kind"] == "answer" and answered(entry["qid"]):
@@ -738,10 +803,10 @@ def attempt(errors, function, *args):
     return None
 
 
-def settle(cfg, runs, errors):
-    """Do what the messages call for, in their order."""
+def settle(cfg, over, errors):
+    """Do what the messages call for, in their order. over: the keys of the runs that ended."""
     state = read()
-    ended = {e["id"] for key, e in state["threads"].items() if key not in runs}
+    ended = {e["id"] for key, e in state["threads"].items() if key in over}
     ags, blocked = orch.agents() or {}, set()
     for entry in state["inbox"]:
         if entry["kind"] != "reply" and entry["where"] in ended:
@@ -754,9 +819,49 @@ def settle(cfg, runs, errors):
 
 
 def close(cfg, key, tid):
-    post(cfg, tid, CLOSING, nonce=tid)
+    post(cfg, tid, CLOSING_LOOSE if is_loose(key) else CLOSING, nonce=tid)
     call(cfg, "PATCH", f"/channels/{tid}", {"archived": True})
+
+
+def close_over(cfg, key, tid):
+    close(cfg, key, tid)
     forget(key, tid)
+
+
+def close_loose(cfg, key):
+    """Close a loose thread that is out of use. It leaves the state first, so an alert that comes
+    meanwhile opens another, and comes back if Discord fails."""
+    def take(s):
+        thread = s["threads"].get(key)
+        if not thread or in_use(s, key, thread):
+            return None
+        seen = s["seen"].get(thread["id"])
+        drop_thread(s, key, thread["id"])
+        return thread, seen
+    taken = update(take)
+    if not taken:
+        return
+    thread, seen = taken
+    try:
+        close(cfg, key, thread["id"])
+    except DiscordError as e:
+        if e.code == 404:
+            return  # the owner deleted it
+
+        def put_back(s):
+            if key not in s["threads"]:
+                s["threads"][key], s["seen"][thread["id"]] = thread, seen
+        update(put_back)
+        raise
+
+
+def in_use(state, key, thread):
+    """Whether a loose thread is still read. The machine's alerts stay, and are never closed."""
+    since = orch.now() - WAIT_FOR
+    return (key == ALERTS or orch.now() - thread.get("used", 0) < QUIET
+            or any(e["where"] == thread["id"] and max(e.get("at") or 0, written(e["id"])) > since
+                   for e in state["inbox"])
+            or bool(open_questions(key, thread["id"], state)))
 
 
 def report(cfg, errors):
@@ -777,24 +882,34 @@ def poll(cfg):
         state = read()
         outside = [q for q, e in state["questions"].items()
                    if e["channel"] == cfg["channel"] and not answered(q)]
-        if not (runs or state["threads"] or outside or state["inbox"]):
+        if not (runs or set(state["threads"]) - {ALERTS} or outside or state["inbox"]):
             return 0
         errors = []
         for key, run in runs.items():
             if key not in state["threads"]:
-                attempt(errors, thread_of, cfg, run)
-        sources = [(e["id"], key, False) for key, e in read()["threads"].items()]
+                attempt(errors, thread_of, cfg, key, run)
+        state = read()
+        over = {key for key in state["threads"] if key not in runs and not is_loose(key)}
+        sources = [(e["id"], key, key == ALERTS) for key, e in state["threads"].items()]
         if runs or outside:
             sources.append((cfg["channel"], None, True))
         for run in runs.values():  # first: what is read next can be their answer
             attempt(errors, resend, cfg, run)
+        unread = set()
         for tid, key, channel in sources:
-            attempt(errors, read_source, cfg, tid, key, channel, key not in runs)
-        settle(cfg, runs, errors)
+            before = len(errors)
+            attempt(errors, read_source, cfg, tid, key, channel, key in over)
+            if len(errors) > before:
+                unread.add(tid)
+        settle(cfg, over, errors)
         state = read()
         for key, e in state["threads"].items():
-            if key not in runs and not any(x["where"] == e["id"] for x in state["inbox"]):
-                attempt(errors, close, cfg, key, e["id"])
+            if e["id"] in unread:
+                continue  # something of the owner's can be in it
+            if is_loose(key):
+                attempt(errors, close_loose, cfg, key)
+            elif key in over and not any(x["where"] == e["id"] for x in state["inbox"]):
+                attempt(errors, close_over, cfg, key, e["id"])
         report(cfg, errors)
     return 0
 
