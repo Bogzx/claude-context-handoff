@@ -81,7 +81,17 @@ def report(args, pane):
     role = args.get("role") or orch.run_of(pane)[1] or (
         "orchestrator" if any(k in args for k in ORCH_FIELDS) else "worker")
     orch.write_report(pane, dict(args, role=role, time=orch.now()))
-    return "Report recorded."
+    run, member = orch.run_of(pane)
+    waits = [q for q in run.get("questions") or [] if q.get("id") and not q.get("answered")
+             ] if member == "orchestrator" else []
+    if not waits:
+        return "Report recorded."
+    return "\n".join(
+        ["Report recorded. Still open for the owner:"]
+        + [f"- {q['id']} ({orch.ago(orch.now() - q['time'])}): {orch.first_line(q['text'], 100)}"
+           for q in waits]
+        + ["One that the owner answered in the chat, or that no longer matters, is closed with "
+           "`orch answer <id> \"<their words, or why it is over>\"`. The others just wait."])
 
 
 HANDLERS = {"report": (REPORT, report)}

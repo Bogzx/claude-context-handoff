@@ -131,3 +131,22 @@ def test_unknown_methods_and_bad_json(mcp):
     unknown, bad = [json.loads(x) for x in out.getvalue().splitlines()]
     assert unknown["id"] == 7 and unknown["error"]["code"] == -32601
     assert bad["id"] is None and bad["error"]["code"] == -32700
+
+
+def test_the_report_names_the_questions_that_are_still_open(mcp, monkeypatch):  # Q6
+    runs = mcp.root / "runs"
+    runs.mkdir(parents=True)
+    now = time.time()
+    (runs / "w1-p0.json").write_text(json.dumps({
+        "orchestrator": PANE, "created": now - 9000, "until": now + 9000, "ended": None, "goal": "",
+        "workers": {"w1:p1": {"label": "fix"}}, "questions": [
+            {"id": "q1", "time": now - 7300, "pane": PANE, "text": "Deploy #75?", "answered": None},
+            {"id": "q2", "time": now - 60, "pane": PANE, "text": "Merge?", "answered": now}]}))
+
+    told = mcp.module.call({"name": "report", "arguments": {"summary": "x", "state": "working"}}, PANE)
+    worker = mcp.module.call({"name": "report", "arguments": {"summary": "x", "status": "done"}}, "w1:p1")
+
+    text = told["content"][0]["text"]
+    assert text.startswith("Report recorded.") and "q1 (2h01): Deploy #75?" in text
+    assert "q2" not in text and "orch answer" in text
+    assert worker["content"][0]["text"] == "Report recorded."

@@ -259,6 +259,8 @@ class Machine:
         self.enter()
         self.patch.setitem(sys.modules, "orch", self.orch)
         self.patch.delitem(sys.modules, "orch_discord", raising=False)  # it holds its orch
+        if argv[0] == "ask":  # also one from before `orch ask` had rules: no options, or longer
+            self.patch.setattr(self.orch, "check_question", lambda text, options: None, raising=False)
         return self.orch.main(["--orch", pane, *argv])
 
     def poll(self):
@@ -1859,7 +1861,8 @@ def orch(box, *argv, pane=None):
 
 def test_asking_returns_while_discord_hangs(box, discord):  # AC3
     discord.hang = threading.Event()  # set only after the command is back
-    assert "sent to the owner" in orch(box, "ask", "OK?", pane=BOSS)
+    assert "sent to the owner" in orch(box, "ask", "OK?", "--option", "Yes", "--option", "No",
+                                       pane=BOSS)
     assert discord.sent() == []
 
 
@@ -1881,7 +1884,7 @@ def test_a_question_is_asked_and_answered(box, discord):  # AC1, AC5, AC7, AC10
 def test_two_alerts_at_once_open_one_thread(box, discord):  # AC5
     box.start_run()
     for text in ("First?", "Second?"):
-        orch(box, "ask", text, pane=BOSS)
+        orch(box, "ask", text, "--option", "Yes", "--option", "No", pane=BOSS)
     wait_until(lambda: {"First?", "Second?"} <= {
         q for q in ("First?", "Second?") for m in discord.sent() if q in m["content"]})
     assert len(discord.threads()) == 1

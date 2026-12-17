@@ -35,7 +35,7 @@ Read the file for a stage when you reach it:
 ## Start
 
 1. Restate the goal in the user's words, and list the features and fixes in it. Ask only about big
-   decisions (below), in one `orch ask`.
+   decisions (below).
 2. Split by file ownership: no file has two owners at the same time. Say the split in one message (worker, model, files,
    first task), then start unless told to wait.
 3. Start the workers and register the run (fleet.md). Two or three workers are enough to begin with.
@@ -59,8 +59,11 @@ Before you ask: can you find the answer in the request, the decision log, the re
 with your own recommendation if nobody answered? Then do that and don't ask.
 
 When you do ask:
-- one `orch ask` with everything that is open, not one after another; what can wait goes with the next one;
-- one or two sentences in plain words, the options, and your recommendation first;
+- one decision per `orch ask`, most urgent first. `orch ask` refuses a numbered list of questions: a short reply to two
+  decisions can't be told apart;
+- at least two `--option`s, also for something only the user can do ("Done" / "Not now");
+- one or two sentences in plain words, 600 characters at most, with your recommendation;
+- what needs no answer, such as a production step that was approved, is an `orch notify "<title>" "<text>"`;
 - a `--default` and `--by` whenever going ahead is safe, and the rest of the fleet keeps working;
 - never "shall I continue?", and never the same question twice.
 
@@ -71,7 +74,8 @@ When you do ask:
 - A worker's "done" is a claim. Accept it only with the command it ran and the result. Code with no test evidence goes
   back.
 - Answer workers yourself, and decide small things yourself (see "What to ask the user"). When the user answers in the
-  chat, close the question: `orch answer <id> "<their words>"` (`orch status` lists the open ones).
+  chat, close the question: `orch answer <id> "<their words>"`. The `report` tool names the open ones every turn; one
+  that no longer matters is closed the same way, with the reason.
 - Keep a queue with one briefed task ready per worker. One spec agent can be a feature ahead of the implementers.
 - Keep `.agents/HANDOFF.md` true: goal, stage of every feature, owners, next steps. Replace stale lines.
 - End every working turn with the orch `report` tool, then a short status.

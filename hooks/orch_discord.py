@@ -51,7 +51,6 @@ RESEND_FOR = 24 * 3600  # an older one has been seen elsewhere, or no longer mat
 SEND_PATIENCE = 30 * 60  # seconds an alert waits for it, in its own process
 RESEND = 60  # seconds after which a question that isn't in Discord is sent again
 LIMIT = 2000  # characters in a message
-QUESTION_CHARS = 600
 GOAL_CHARS = 50  # in a thread's name
 REPLY_CHARS = 1800  # of the orchestrator's last message
 CHANNEL_AGE = 10 * 60  # a message in the channel older than this when read is not answered
@@ -378,7 +377,7 @@ def question_text(cfg, event):
                                         f"{orch.clock(event['default_at'])} unless you answer.")
     how = "reply with a number or your own words" if options else "reply to answer"
     return laid_out(cfg, ASKS, "Question", [
-        fit(untabled(event.get("question") or event["body"]), QUESTION_CHARS), "\n".join(options),
+        fit(untabled(event.get("question") or event["body"]), orch.QUESTION_CHARS), "\n".join(options),
         default], event.get("pane"), how)
 
 

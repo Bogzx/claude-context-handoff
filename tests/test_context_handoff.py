@@ -118,6 +118,11 @@ def write_handoff(lineage, text="STATE\n"):
     os.utime(handoff, (later, later))
 
 
+def test_the_rules_end_a_permission_that_was_used(hook, tmp_path):  # Q7 of the questions spec
+    rules = hook.structure(tmp_path)
+    assert "A permission to do one thing" in rules and "ends when that thing is done" in rules
+
+
 def test_soft_notice_creates_a_lineage_with_a_sealed_log(hook, run):
     out = run("PostToolUse", tokens=450_000)
 
@@ -241,6 +246,43 @@ def test_stop_blocks_once_when_a_decision_left_the_list_unexplained(hook, run):
     assert "D1 left the list" in out["reason"]  # D2 is named by D4
     assert str(lineage / hook.IN_FORCE_SEALED) in out["reason"]
     assert run("Stop", tokens=450_000) is None
+
+
+def long_list(hook, run, kept):
+    """At its second handoff, a list that had D1 to D10 at the first one and now has `kept`."""
+    lineage = listed(hook, run, "", "")
+    line = "- D{0} agent: rule {0}\n".format
+    (lineage / "decisions.md").write_text("# Decision log\n" + "".join(line(n) for n in range(1, 11)))
+    (lineage / hook.IN_FORCE).write_text("".join(line(n) for n in range(1, 11)))
+    hook.seal(lineage)
+    append(lineage / "decisions.md", "- D11 agent: no longer in force: D10, done.\n" if kept < 10
+           else "- D11 agent: a new one\n")
+    (lineage / hook.IN_FORCE).write_text("".join(line(n) for n in [*range(1, kept + 1), 11]))
+    return lineage
+
+
+def test_stop_asks_once_to_check_a_long_list_that_only_grew(hook, run):  # Q9
+    long_list(hook, run, kept=10)
+    out = run("Stop", tokens=450_000)
+    assert out["decision"] == "block"
+    assert "D1, D2, D3" in out["reason"] and "already done" in out["reason"]
+    assert run("Stop", tokens=450_000) is None
+
+
+def test_a_long_list_that_was_checked_passes(hook, run):  # Q9
+    long_list(hook, run, kept=9)
+    assert run("Stop", tokens=450_000) is None
+
+
+def test_the_request_names_what_was_carried_over(hook, run):  # Q9
+    lineage = long_list(hook, run, kept=9)
+    assert "since the last handoff or longer: D1, D2, D3, D4, D5, D6, D7, D8, D9. " in (
+        hook.soft_message(410_000, lineage))
+
+
+def test_the_first_request_names_nothing_carried_over(hook, run):  # Q9
+    out = run("PostToolUse", tokens=450_000)
+    assert "since the last handoff" not in out["hookSpecificOutput"]["additionalContext"]
 
 
 def test_a_decision_the_log_ends_may_leave_the_list(hook, run):
