@@ -485,6 +485,8 @@ def test_a_late_alert_never_enters_the_next_runs_thread(box, discord, thread, mo
     assert not [m for m in discord.sent(new) if "About release 6?" in m["content"]]
     told = [m for m in discord.sent() if "About release 6?" in m["content"]]
     assert len(told) == (0 if kind == "ask" else 1)  # nobody is left to answer
+    assert {t["name"] for t in discord.threads()} - {"box1 / alerts"} == {
+        "webshop / box1 / release 6", "webshop / box1 / release 7"}
 
 
 def test_a_question_that_could_not_be_sent_is_sent_later_once(box, discord, thread):  # AC3
@@ -632,6 +634,35 @@ def test_a_run_that_starts_takes_over_the_thread_of_its_pane(box, discord):  # A
     assert "yes" in first and "how far are you?" in second
 
 
+@pytest.mark.parametrize("more", [False, True], ids=["alone", "with the run's own"])
+def test_a_bare_number_counts_the_questions_from_before_the_run(box, discord, more):  # AC7, AC26
+    box.run("ask", "Deploy #75?", "--option", "Yes", "--option", "No")
+    box.start_run()
+    box.poll()
+    [thread] = discord.threads()
+    if more:
+        box.run("ask", "Merge #80?", "--option", "Merge", "--option", "Wait")
+    discord.say(thread["id"], "1")
+    box.poll()
+    if more:
+        told = discord.sent(thread["id"])[-1]["content"]
+        assert box.prompts() == [] and "Deploy #75?" in told and "Merge #80?" in told
+    else:
+        assert "Yes" in box.prompts()[0][1]
+
+
+def test_a_question_sent_late_joins_the_run_that_started_since(box, discord, monkeypatch):  # AC26
+    waiting = []
+    with monkeypatch.context() as patch:
+        patch.setattr(box.orch.orch_os, "spawn_detached", lambda cmd, **kw: waiting.append(cmd))
+        box.run("ask", "Deploy #75?")
+        box.start_run()
+        box.poll()
+    subprocess.run(waiting[0], env=dict(os.environ, **box.environ()), timeout=60, check=True)
+    [thread] = discord.threads()
+    assert "Deploy #75?" in discord.sent(thread["id"])[-1]["content"]
+
+
 def test_a_thread_that_cannot_be_renamed_is_still_taken_over(box, discord):  # AC26
     box.run("ask", "Deploy #75?")
     discord.status_for = lambda method, path: 500 if method == "PATCH" else None
@@ -687,6 +718,92 @@ def test_the_thread_of_an_agent_without_a_run_closes_after_a_quiet_hour(box, dis
     asked = len(discord.requests)
     box.poll()
     assert len(discord.requests) == asked  # AC19
+
+
+def quiet_thread(box, discord):
+    """The thread of an agent without a run, with nothing open in it."""
+    box.agent("w9:p9", "idle")
+    box.run("ask", "Which branch?", pane="w9:p9")
+    thread = loose(discord)
+    discord.say(thread, "main", reply_to=discord.sent(thread)[0]["id"])
+    box.poll()
+    return thread
+
+
+def test_a_message_at_the_end_of_the_quiet_hour_still_arrives(box, discord):  # AC26
+    thread = quiet_thread(box, discord)
+    box.t += 59 * MINUTE
+    discord.say(thread, "check the logs too")
+    box.t += 2 * MINUTE
+    box.poll()
+    assert "check the logs too" in box.prompts()[-1][1]
+    assert not discord.channels[thread]["thread_metadata"]["archived"]
+
+
+def test_a_message_that_waits_keeps_the_thread_open_for_a_day(box, discord):  # AC26
+    thread = quiet_thread(box, discord)
+    box.agent("w9:p9", "blocked")
+    discord.say(thread, "check the logs too")
+    box.poll()
+    box.t += 3 * 3600
+    box.poll()
+    assert not discord.channels[thread]["thread_metadata"]["archived"]
+    box.t += 22 * 3600
+    box.poll()
+    assert discord.channels[thread]["thread_metadata"]["archived"]
+
+
+def test_the_quiet_hour_starts_at_the_agents_answer(box, discord):  # AC26
+    thread = quiet_thread(box, discord)
+    discord.say(thread, "how far are you?")
+    box.poll()
+    box.transcript("w9:p9", {"type": "user", "message": {"content": delivered(box)}})
+    box.t += 50 * MINUTE
+    box.turn_end("w9:p9", "Half way.")
+    box.poll()
+    assert discord.sent(thread)[-1]["content"] == "Half way."
+    box.t += 30 * MINUTE
+    box.poll()
+    assert not discord.channels[thread]["thread_metadata"]["archived"]
+    box.t += 40 * MINUTE
+    box.poll()
+    assert discord.channels[thread]["thread_metadata"]["archived"]
+
+
+def test_a_thread_opened_during_a_look_is_not_closed_by_it(box, discord, thread,
+                                                           monkeypatch):  # AC26, AC27
+    agents, sent = box.orch.agents, []
+
+    def meanwhile():  # after the look has read the threads
+        if not sent:
+            sent.append(True)
+            box.orch.emit("test", "Disk full", "look at it", push=True)
+            box.orch.ask("w9:p9", "Which branch?")
+        return agents()
+    monkeypatch.setattr(box.orch, "agents", meanwhile)
+    box.poll()
+    assert sent and len(discord.threads()) == 3
+    assert not any(t["thread_metadata"]["archived"] for t in discord.threads())
+    assert box.events("discord-failed") == []
+
+
+def test_a_thread_that_could_not_be_closed_is_closed_later(box, discord):  # AC26
+    thread = quiet_thread(box, discord)
+    box.t += 2 * 3600
+    discord.status_for = lambda method, path: 500 if method == "PATCH" else None
+    box.poll()
+    discord.status_for = lambda method, path: None
+    box.poll()
+    assert discord.channels[thread]["thread_metadata"]["archived"]
+
+
+def test_a_reply_to_an_alert_of_no_agent_is_told_so(box, discord, thread):  # AC27
+    box.orch.emit("test", "Disk full", "look at it", push=True)
+    found = loose(discord)
+    said = discord.say(found, "fix it", reply_to=discord.sent(found)[0]["id"])
+    box.poll()
+    reply = discord.sent(found)[-1]
+    assert reply["message_reference"]["message_id"] == said and "reaches an agent" in reply["content"]
 
 
 def test_an_alert_of_no_agent_goes_to_the_machines_thread(box, discord, thread):  # AC27
@@ -822,7 +939,10 @@ def test_a_question_from_outside_a_run_is_answered_in_its_thread(box, discord): 
     assert pane == "w9:p9" and "dev" in text
 
 
-def test_a_question_sent_to_the_channel_before_an_update_is_answered_there(box, discord):  # AC7
+@pytest.mark.parametrize("seen", [True, False])
+def test_a_question_sent_to_the_channel_before_an_update_is_answered_there(box, discord,
+                                                                            seen):  # AC7
+    """However old the answer is: only an old status or stray text in the channel is skipped."""
     box.agent("w9:p9", "idle")
     box.run("ask", "Which branch?", pane="w9:p9")
     path = box.root / "discord.json"
@@ -830,14 +950,16 @@ def test_a_question_sent_to_the_channel_before_an_update_is_answered_there(box, 
     [entry] = state["questions"].values()
     entry.update(channel=CHANNEL, message=discord.add(CHANNEL, BOT, "Which branch?")["id"])
     path.write_text(json.dumps(dict(state, threads={})))
+    if seen:
+        box.poll()
     discord.say(CHANNEL, "main", reply_to=entry["message"])
+    box.t += 20 * MINUTE
     box.poll()
     assert "main" in box.prompts()[0][1]
 
 
 @pytest.mark.parametrize("reply", [True, False])
 def test_an_old_answer_still_counts_after_an_outage(box, discord, reply):  # AC7
-    """Only an old status or stray text in the channel is skipped."""
     box.agent("w9:p9", "idle")
     box.run("ask", "Which branch?", pane="w9:p9")
     asked = discord.sent(loose(discord))[-1]["id"]

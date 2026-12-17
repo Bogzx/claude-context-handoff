@@ -36,8 +36,8 @@ Outside a run
 - AC26. An agent without a run gets a thread named after the agent or its folder, the machine and the pane. It works like a
   run's: answers, bare numbers and messages reach that agent. If a run starts in the pane, its thread is this one, renamed,
   so a question asked just before the start stays with the run. Without one it is closed like a run's an hour after the last
-  message in it, once no question in it is open.
-- AC27. An alert of no agent, such as a script's `orch notify`, goes to one thread per machine, "desktop / alerts", which
+  message in it, once no question in it is open and no message of the last day waits for the agent or its answer.
+- AC27. An alert of no agent, such as a script's `orch notify`, or one of a run that has ended since, goes to one thread per machine, "desktop / alerts", which
   stays. Nothing written there reaches an agent, and the bot says so. `orch notify` in an agent's pane goes to that agent's
   thread.
 

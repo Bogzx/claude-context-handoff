@@ -57,6 +57,7 @@ REPLY_CHARS = 1800  # of the orchestrator's last message
 CHANNEL_AGE = 10 * 60  # a message in the channel older than this when read is not answered
 STILL_WORKING = 15 * 60
 QUIET = 3600  # after the last message in it, the thread of an agent without a run is closed
+WAIT_FOR = 24 * 3600  # how long a message for such an agent keeps its thread open
 ALERTS = "@"  # the key of the thread for alerts of no agent
 PROMPTABLE = ("idle", "done", "working")  # typing at a blocked agent would answer its dialog
 EPOCH_MS = 1420070400000  # of Discord's snowflakes
@@ -147,7 +148,10 @@ def post(cfg, where, text, ping=False, reply_to=None, nonce=None):
 def reply(cfg, entry, text, tag):
     """Reply to the owner's message. With the nonce a crash right after it repeats nothing; tag
     tells apart the replies that one message can get."""
-    return post(cfg, entry["where"], text, reply_to=entry["id"], nonce=f"{entry['id']}{tag}")
+    sent = post(cfg, entry["where"], text, reply_to=entry["id"], nonce=f"{entry['id']}{tag}")
+    if is_loose(entry["run"] or ""):
+        update(lambda s: s["threads"].get(entry["run"], {}).update(used=orch.now()))
+    return sent
 
 
 def react(cfg, where, mid, emoji):
@@ -398,7 +402,10 @@ def send_once(cfg, event):
     run = current(event["run"]) if event.get("run") else None
     if event["kind"] == "ask" and event.get("run") and not run:
         return  # nobody is left to answer
-    key = run_key(run) if run else f"{event.get('pane') or ''}@"
+    if not event.get("run") and event.get("pane"):  # a run can have started since
+        run = orch.run_of(event["pane"])[0]
+    # One of a run that has ended belongs in no thread that the pane's next run could take over.
+    key = run_key(run) if run else ALERTS if event.get("run") else f"{event.get('pane') or ''}@"
     where = thread_of(cfg, key, run)
     text = (question_text if event["kind"] == "ask" else alert_text)(cfg, event)
     nonce = event.get("id")  # a question comes once
@@ -435,11 +442,12 @@ def answered(qid):
 
 
 def open_questions(key, tid, state):
-    """Of the run, also those whose message the state doesn't know."""
-    if is_loose(key):
-        return [q for q, e in state["questions"].items() if e["channel"] == tid and not answered(q)]
-    return [q["id"] for q in (current(key) or {}).get("questions") or []
-            if q.get("id") and not q.get("answered")]
+    """In the thread: the run's, also those whose message the state doesn't know, and those asked
+    there before the run."""
+    of_run = [q["id"] for q in (current(key) or {}).get("questions") or []
+              if q.get("id") and not q.get("answered")]
+    return of_run + [q for q, e in state["questions"].items()
+                     if e["channel"] == tid and q not in of_run and not answered(q)]
 
 
 def reply_entry(base, text, **extra):
@@ -516,7 +524,8 @@ def entries_for(cfg, m, tid, key, channel, state):
     if channel and not qid:
         # Old text was written while nothing read the channel. A reply to another machine's
         # question is its to answer.
-        if int(m["id"]) < int(snowflake(orch.now() - CHANNEL_AGE)) or ref:
+        if int(m["id"]) < int(snowflake(orch.now() - CHANNEL_AGE)) or (
+                ref and key != ALERTS):
             return []
         return [reply_entry(base, "", status="*") if text.lower() == "status"
                 else reply_entry(base, USE_A_THREAD)]
@@ -780,10 +789,10 @@ def attempt(errors, function, *args):
     return None
 
 
-def settle(cfg, live, errors):
-    """Do what the messages call for, in their order."""
+def settle(cfg, over, errors):
+    """Do what the messages call for, in their order. over: the keys of the runs that ended."""
     state = read()
-    ended = {e["id"] for key, e in state["threads"].items() if key not in live}
+    ended = {e["id"] for key, e in state["threads"].items() if key in over}
     ags, blocked = orch.agents() or {}, set()
     for entry in state["inbox"]:
         if entry["kind"] != "reply" and entry["where"] in ended:
@@ -798,14 +807,46 @@ def settle(cfg, live, errors):
 def close(cfg, key, tid):
     post(cfg, tid, CLOSING_LOOSE if is_loose(key) else CLOSING, nonce=tid)
     call(cfg, "PATCH", f"/channels/{tid}", {"archived": True})
+
+
+def close_over(cfg, key, tid):
+    close(cfg, key, tid)
     forget(key, tid)
+
+
+def close_loose(cfg, key):
+    """Close a loose thread that is out of use. It leaves the state first, so an alert that comes
+    meanwhile opens another, and comes back if Discord fails."""
+    def take(s):
+        thread = s["threads"].get(key)
+        if not thread or in_use(s, key, thread):
+            return None
+        seen = s["seen"].get(thread["id"])
+        drop_thread(s, key, thread["id"])
+        return thread, seen
+    taken = update(take)
+    if not taken:
+        return
+    thread, seen = taken
+    try:
+        close(cfg, key, thread["id"])
+    except DiscordError as e:
+        if e.code == 404:
+            return  # the owner deleted it
+
+        def put_back(s):
+            if key not in s["threads"]:
+                s["threads"][key], s["seen"][thread["id"]] = thread, seen
+        update(put_back)
+        raise
 
 
 def in_use(state, key, thread):
     """Whether a loose thread is still read. The machine's alerts stay, and are never closed."""
-    return key == ALERTS or is_loose(key) and (
-        orch.now() - thread.get("used", 0) < QUIET
-        or bool(open_questions(key, thread["id"], state)))
+    since = int(snowflake(orch.now() - WAIT_FOR))
+    return (key == ALERTS or orch.now() - thread.get("used", 0) < QUIET
+            or any(e["where"] == thread["id"] and int(e["id"]) > since for e in state["inbox"])
+            or bool(open_questions(key, thread["id"], state)))
 
 
 def report(cfg, errors):
@@ -833,20 +874,21 @@ def poll(cfg):
             if key not in state["threads"]:
                 attempt(errors, thread_of, cfg, key, run)
         state = read()
-        live = set(runs) | {key for key, e in state["threads"].items() if in_use(state, key, e)}
+        over = {key for key in state["threads"] if key not in runs and not is_loose(key)}
         sources = [(e["id"], key, key == ALERTS) for key, e in state["threads"].items()]
         if runs or outside:
             sources.append((cfg["channel"], None, True))
         for run in runs.values():  # first: what is read next can be their answer
             attempt(errors, resend, cfg, run)
         for tid, key, channel in sources:
-            attempt(errors, read_source, cfg, tid, key, channel,
-                    not channel and key not in live)
-        settle(cfg, live, errors)
+            attempt(errors, read_source, cfg, tid, key, channel, key in over)
+        settle(cfg, over, errors)
         state = read()
         for key, e in state["threads"].items():
-            if key not in live and not any(x["where"] == e["id"] for x in state["inbox"]):
-                attempt(errors, close, cfg, key, e["id"])
+            if is_loose(key):
+                attempt(errors, close_loose, cfg, key)
+            elif key in over and not any(x["where"] == e["id"] for x in state["inbox"]):
+                attempt(errors, close_over, cfg, key, e["id"])
         report(cfg, errors)
     return 0
 
