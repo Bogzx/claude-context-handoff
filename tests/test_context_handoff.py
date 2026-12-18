@@ -42,6 +42,10 @@ elif args[:2] == ["agent", "list"]:
     print(json.dumps({"result": {"agents": [a for a in [agent()] if a]}}))
 elif st.get("dialog") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
     st["phase"] = "gone"  # its Enter picked "No, exit" at the trust question: Claude quit
+elif args[:2] == ["agent", "prompt"] and args[3].startswith("/remote-control "):
+    if cfg.get("rc_by_command"):  # cfg "sessions": the new session's record shows the bridge
+        Path(cfg["sessions"], "9.json").write_text(json.dumps(
+            {"sessionId": "s2", "bridgeSessionId": "cse_2"}))
 elif args[:2] == ["agent", "prompt"]:
     if args[3] == "/exit":
         st["phase"] = "old" if cfg.get("stays") else "gone"  # stays: Claude's view keeps running
@@ -64,6 +68,9 @@ elif args[:2] == ["pane", "run"]:
     st["phase"] = "gone" if cfg.get("launch_fails") else "new"
     st["new"] = cfg.get("new", st["new"])
     st["dialog"] = bool(cfg.get("screen"))
+    if cfg.get("rc_by_flag") and "--remote-control" in args[3]:
+        Path(cfg["sessions"], "9.json").write_text(json.dumps(
+            {"sessionId": "s2", "bridgeSessionId": "cse_2"}))
     lineage = args[3].split("HANDOFF_LINEAGE=")[-1].split()[0]
     if "HANDOFF_LINEAGE=" in args[3] and not cfg.get("someone_else"):  # its SessionStart hook
         state = here.parent / "handoffs" / "state" / "s2.json"
@@ -1720,3 +1727,272 @@ def test_account_switch_now_reports_a_dialog_in_the_new_agent(hook, switch, herd
     assert len([c for c in calls() if c[:2] == ["agent", "list"]]) < 10  # did not wait 90 s
     [event] = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
     assert event["kind"] == "account-failed"
+
+
+# --- Remote Control and Claude in Chrome carry over ---------------------------------------------
+
+@pytest.mark.parametrize("argv, args", [
+    (["--remote-control"], []),
+    (["--remote-control", "lead"], []),
+    (["--rc"], []),
+    (["--rc=lead", "--verbose"], ["--verbose"]),
+    (["--remote-control", "--model", "x"], ["--model", "x"]),
+    (["--remote-control-session-name-prefix", "spade", "--rc"],
+     ["--remote-control-session-name-prefix", "spade"]),
+])
+def test_relaunch_drops_remote_controls_flag_and_its_optional_name(hook, argv, args):
+    assert hook.relaunch_args(argv, None, None) == args
+
+
+@pytest.mark.parametrize("args, carry, out", [
+    ([], {"rc": "lead"}, ["--remote-control", "lead"]),
+    ([], {"rc": ""}, ["--remote-control", "w1"]),  # unnamed: the agent's name
+    (["--model", "x"], {"chrome": []}, ["--model", "x", "--chrome"]),
+    (["--chrome"], {"chrome": []}, ["--chrome"]),
+    (["--no-chrome", "--verbose"], {"chrome": []}, ["--verbose", "--chrome"]),
+    (["--no-chrome"], {}, ["--no-chrome"]),
+])
+def test_add_carry(hook, args, carry, out):
+    rc = carry.get("rc")
+    assert hook.add_carry(args, carry, (rc or "w1") if rc is not None else None) == out
+
+
+def jsonl(path, entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return path
+
+
+def bridge_entry(on):
+    return {"type": "bridge-session", "sessionId": "s1", "bridgeSessionId": "cse_1" if on else "",
+            "lastSequenceNum": 0}
+
+
+def chrome_call(tool_id, name="mcp__claude-in-chrome__tabs_context_mcp"):
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": tool_id, "name": name, "input": {}}]}}
+
+
+def chrome_result(tool_id, stamp, content):
+    return {"type": "user", "timestamp": stamp, "message": {"content": [
+        {"tool_use_id": tool_id, "type": "tool_result", "content": content}]}}
+
+
+TABS_JSON = [{"type": "text", "text": json.dumps({"availableTabs": [
+    {"tabId": 1, "title": "New Tab", "url": "chrome://newtab/"},
+    {"tabId": 2, "title": "Docs", "url": "https://example.com/docs"}], "tabGroupId": 7})}]
+TABS_TEXT = [{"type": "text", "text": "Navigated to https://example.org/a"},
+             {"type": "text", "text": '\n\nTab Context:\n- Executed on tabId: 3\n- Available tabs:\n'
+                                      '  \u2022 tabId 3: "A \\"page\\"" ("https://example.org/a")\n'
+                                      '  \u2022 tabId 4: "New Tab" ("chrome://newtab/")'}]
+
+
+@pytest.mark.parametrize("entries, argv, state", [
+    ([bridge_entry(True)], [], (True, None)),
+    ([bridge_entry(True), bridge_entry(False)], ["--rc", "x"], (False, "x")),  # turned off
+    ([bridge_entry(False), bridge_entry(True)], ["-n", "lead"], (True, "lead")),
+    ([], ["--remote-control", "lead"], (True, "lead")),
+    ([], ["--remote-control", "--name", "w1"], (True, "w1")),
+    ([], [], (False, None)),
+])
+def test_remote_control_state(hook, tmp_path, entries, argv, state):
+    transcript = jsonl(tmp_path / "s1.jsonl", [{"type": "user", "message": {"content": "hi"}},
+                                               *entries])
+    assert hook.rc_state(str(transcript), argv, tmp_path, 123) == state
+
+
+def test_remote_control_state_from_the_session_record(hook, tmp_path):
+    transcript = jsonl(tmp_path / "s1.jsonl", [{"type": "user", "message": {"content": "hi"}}])
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "sessions" / "123.json").write_text(json.dumps(
+        {"sessionId": "s1", "bridgeSessionId": "cse_1", "name": "orchestrator"}))
+    assert hook.rc_state(str(transcript), [], tmp_path, 123) == (True, "orchestrator")
+
+
+def test_remote_control_record_is_found_far_back_in_a_long_transcript(hook, tmp_path):
+    filler = [{"type": "user", "message": {"content": "x" * 5000}}] * 600  # ~3 MB, several chunks
+    transcript = jsonl(tmp_path / "s1.jsonl", [bridge_entry(True), *filler])
+    assert hook.bridge(str(transcript)) is True
+
+
+def test_chrome_is_used_only_through_a_tool_call(hook, tmp_path):
+    mention = {"type": "attachment", "attachment": {
+        "type": "mcp_instructions_delta", "text": "mcp__claude-in-chrome__navigate ..."}}
+    transcript = jsonl(tmp_path / "s1.jsonl", [mention])
+    assert hook.chrome_state(str(transcript)) == (False, None)
+    jsonl(transcript, [mention, chrome_call("t1", "mcp__claude-in-chrome__navigate")])
+    assert hook.chrome_state(str(transcript)) == (True, None)
+
+
+def test_chrome_turned_on_with_the_command(hook, tmp_path):
+    transcript = jsonl(tmp_path / "s1.jsonl", [{"type": "user", "message": {
+        "content": "<command-name>/chrome</command-name>\n<command-args></command-args>"}}])
+    assert hook.chrome_state(str(transcript)) == (True, None)
+
+
+def test_chrome_tabs_from_json_and_text(hook, tmp_path):
+    transcript = jsonl(tmp_path / "s1.jsonl", [
+        chrome_call("t1"), chrome_result("t1", "2026-12-18T10:00:00Z", TABS_JSON)])
+    assert hook.chrome_state(str(transcript)) == (
+        True, [{"title": "Docs", "url": "https://example.com/docs"}])  # chrome:// skipped
+    jsonl(transcript, [chrome_call("t2", "mcp__claude-in-chrome__navigate"),
+                       chrome_result("t2", "2026-12-18T10:00:00Z", TABS_TEXT)])
+    assert hook.chrome_state(str(transcript)) == (
+        True, [{"title": 'A \\"page\\"', "url": "https://example.org/a"}])
+
+
+def test_chrome_tabs_are_the_newest_across_the_session_and_its_subagents(hook, tmp_path):
+    transcript = jsonl(tmp_path / "s1.jsonl", [
+        chrome_call("t1"), chrome_result("t1", "2026-12-18T10:00:00Z", TABS_JSON),
+        # a result that only quotes a tab list (a Read of a transcript, say) is no tab list
+        chrome_result("bash1", "2026-12-18T12:00:00Z", TABS_TEXT)])
+    jsonl(tmp_path / "s1" / "subagents" / "agent-a1.jsonl", [
+        chrome_call("t2", "mcp__claude-in-chrome__navigate"),
+        chrome_result("t2", "2026-12-18T11:00:00Z", TABS_TEXT)])
+    jsonl(tmp_path / "s1" / "subagents" / "agent-a2.jsonl", [
+        chrome_call("t3"), chrome_result("t3", "2026-12-18T09:00:00Z", TABS_JSON)])
+
+    used, tabs = hook.chrome_state(str(transcript))
+
+    assert used and [t["url"] for t in tabs] == ["https://example.org/a"]
+
+
+def test_capture_and_its_opt_outs(hook, tmp_path, monkeypatch):
+    transcript = jsonl(tmp_path / "s1.jsonl", [
+        bridge_entry(True), chrome_call("t1"),
+        chrome_result("t1", "2026-12-18T10:00:00Z", TABS_JSON)])
+    args = (str(transcript), ["--rc", "lead"], tmp_path, 123)
+    assert hook.capture(*args) == {
+        "rc": "lead", "chrome": [{"title": "Docs", "url": "https://example.com/docs"}]}
+    monkeypatch.setenv("HANDOFF_KEEP_RC", "0")
+    assert list(hook.capture(*args)) == ["chrome"]
+    monkeypatch.setenv("HANDOFF_KEEP_CHROME", "0")
+    assert hook.capture(*args) == {}
+
+
+def test_start_respawn_records_what_carries_over(hook, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERDR_PANE_ID", PANE)
+    monkeypatch.setattr(hook, "claude_pid", lambda: 123)
+    monkeypatch.setattr(hook.orch_os, "argv", lambda pid: ["claude", "--rc", "--model", "x"])
+    started = []
+    monkeypatch.setattr(hook.subprocess, "Popen", lambda args, **kw: started.append(args))
+    transcript = jsonl(tmp_path / "s1.jsonl", [bridge_entry(True), chrome_call("t1")])
+
+    assert hook.start_respawn({"session_id": "s1", "transcript_path": str(transcript)},
+                              Path("L"), "claude-opus-5-5")
+
+    job = json.loads(started[0][-1])
+    assert job["carry"] == {"rc": "", "chrome": []}
+    assert job["args"] == ["--model", "claude-opus-5-5"]
+
+
+def test_start_respawn_survives_an_unreadable_transcript(hook, monkeypatch):
+    monkeypatch.setenv("HERDR_PANE_ID", PANE)
+    monkeypatch.setattr(hook, "claude_pid", lambda: 123)
+    monkeypatch.setattr(hook.orch_os, "argv", lambda pid: ["claude"])
+    monkeypatch.setattr(hook, "chrome_state", lambda t: 1 / 0)
+    started = []
+    monkeypatch.setattr(hook.subprocess, "Popen", lambda args, **kw: started.append(args))
+
+    assert hook.start_respawn({"session_id": "s1", "transcript_path": "/nowhere.jsonl"},
+                              Path("L"), "claude-opus-5-5")
+
+    assert json.loads(started[0][-1])["carry"] == {}
+    assert "could not read what carries over" in (hook.ROOT / "respawn.log").read_text()
+
+
+def test_takeover_relaunches_with_remote_control_and_chrome_and_lists_the_tabs(
+        hook, takeover, herdr_stub, tmp_path):
+    calls, configure = herdr_stub
+    sessions = tmp_path / "acc" / "sessions"
+    sessions.mkdir(parents=True)
+    configure(rc_by_flag=True, sessions=str(sessions))
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+    takeover.job["carry"] = {"rc": "lead", "chrome": [
+        {"title": f"Page {n}", "url": f"https://example.com/{n}"} for n in range(14)]}
+
+    takeover()
+
+    [command] = [c[3] for c in calls() if c[:2] == ["pane", "run"]]
+    assert command.endswith("claude --model claude-opus-5-5 --remote-control lead --chrome")
+    [prompt] = prompts(calls)  # the bridge is up: no /remote-control
+    assert '"Page 0" https://example.com/0; "Page 1"' in prompt
+    assert "https://example.com/11" in prompt and "https://example.com/12" not in prompt
+    assert "(and 2 more)" in prompt
+    assert "createIfEmpty: true" in prompt and "tabs_create_mcp" in prompt
+    assert "Leave the previous agent's tabs alone" in prompt
+    log = (hook.ROOT / "respawn.log").read_text()
+    assert "carried Remote Control 'lead', Chrome with 14 tab(s)" in log
+
+
+def test_takeover_says_chrome_is_on_when_no_tabs_were_recorded(hook, takeover, herdr_stub):
+    calls, _ = herdr_stub
+    takeover.job["carry"] = {"chrome": []}
+
+    takeover()
+
+    [prompt] = prompts(calls)
+    assert "no open tabs on record" in prompt and "tabs_create_mcp" not in prompt
+
+
+def test_takeover_turns_remote_control_on_when_the_flag_did_not(hook, takeover, herdr_stub,
+                                                                tmp_path):
+    calls, configure = herdr_stub
+    sessions = tmp_path / "acc" / "sessions"
+    sessions.mkdir(parents=True)
+    configure(rc_by_command=True, sessions=str(sessions))
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+    takeover.job["carry"] = {"rc": ""}  # unnamed: the agent's name
+
+    takeover()
+
+    first, second = prompts(calls)
+    assert first == "/remote-control w1" and "Context handoff" in second
+    log = (hook.ROOT / "respawn.log").read_text()
+    assert "Remote Control turned on with /remote-control w1" in log
+    assert "respawned w1" in log
+
+
+def test_takeover_goes_on_without_remote_control_and_says_so(hook, takeover, herdr_stub,
+                                                             tmp_path):
+    calls, _ = herdr_stub
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+    takeover.job["carry"] = {"rc": "lead"}
+
+    takeover()
+
+    first, second = prompts(calls)
+    assert first == "/remote-control lead" and "Context handoff" in second
+    log = (hook.ROOT / "respawn.log").read_text()
+    assert "no Remote Control after --remote-control" in log
+    assert "respawned w1" in log and "Remote Control did not come on" in log
+    events = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
+    assert [e["kind"] for e in events] == ["respawn-rc", "respawn"]
+
+
+def test_takeover_without_carry_sends_no_remote_control(hook, takeover, herdr_stub):
+    calls, _ = herdr_stub
+
+    takeover()
+
+    assert not [p for p in prompts(calls) if p.startswith("/remote-control")]
+
+
+def test_account_switch_now_keeps_remote_control_and_chrome(hook, switch, herdr_stub, tmp_path,
+                                                           monkeypatch):
+    job, acc = switch
+    calls, _ = herdr_stub
+    transcript = jsonl(tmp_path / "s1.jsonl", [bridge_entry(True), chrome_call("t1")])
+    status = hook.status_path(PANE)
+    status.parent.mkdir(parents=True)
+    status.write_text(json.dumps({"session": "s1", "transcript": str(transcript)}))
+    monkeypatch.setattr(hook.orch_os, "argv", lambda pid: ["claude", "--rc", "lead"])
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: {})
+
+    assert hook.respawn(job) is True
+
+    [command] = [c[3] for c in calls() if c[:2] == ["pane", "run"]]
+    assert command == (f"{acc} 2 --resume s1 --model claude-haiku-5-5 --remote-control lead "
+                       "--chrome")
+    assert "carried Remote Control 'lead', Chrome with 0 tab(s)" in (
+        hook.ROOT / "respawn.log").read_text()
