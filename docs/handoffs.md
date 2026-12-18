@@ -37,7 +37,8 @@ At the first Stop after the handoff has been written, the hook starts a detached
 4. types `HANDOFF_LINEAGE=<lineage folder> CLAUDE_CONFIG_DIR=… claude <original flags> --model <live model> --effort
    <live effort>` into the pane with `herdr pane run`;
 5. waits until the new agent is idle, restores the old name, and prompts it to read the decision log (see below), then
-   the archived handoff, and continue. The prompt also names the pane's `orch` run, if it has an active one;
+   the archived handoff, and continue. The prompt also names the pane's `orch` run, if it has an active one, and the
+   old session's Chrome tabs (see [Remote Control and Claude in Chrome](#remote-control-and-claude-in-chrome));
 6. checks that the new agent started working. If not, it presses Enter, then sends the prompt once more, and then
    fails loudly. On 2026-11-02 a takeover prompt was typed but never submitted, and the pane sat unstarted for 9 hours
    while the log said "respawned";
@@ -88,6 +89,34 @@ A background session (`CLAUDE_CODE_SESSION_KIND=bg`) inherits the pane's `HERDR_
 and its nearest `claude` process is the daemon that hosts all of them. It gets no takeover: its turn end raises a
 `respawn-failed` alert instead. A session opened from the view looks like any conversation in the pane, so a prompt
 sent to the pane reaches that session.
+
+### Remote Control and Claude in Chrome
+
+A new session starts with Remote Control off and its own, empty Chrome tab group, so the hook reads the old session
+before the takeover and brings both back:
+
+- **Remote Control.** It counts as on when the last `bridge-session` record in the transcript has a bridge id (an
+  empty id means it was turned off), else when the session record `$CLAUDE_CONFIG_DIR/sessions/<pid>.json` has one or
+  argv has `--remote-control`/`--rc`. `/remote-control` typed in the session doesn't show in argv, which is why the
+  transcript comes first. The relaunch drops the old flag and adds `--remote-control <name>`: the old name (from the
+  flag, `--name` or the session record), else the herdr agent name. The name is always given, or the flag would take
+  the next argument as one. Once the new agent is ready, the takeover waits up to 15 s for its bridge. If none shows,
+  it sends `/remote-control <name>` once, closes a dialog that opens, and checks again; if there is still none it logs
+  that, raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
+  bridge: there it opens a panel with a disconnect option.
+- **Claude in Chrome.** It counts as used when the session or one of its subagents called a
+  `mcp__claude-in-chrome__*` tool or ran `/chrome`. Tool lists and MCP instructions name those tools too, so a plain
+  mention doesn't count. The relaunch then adds `--chrome` (in place of a `--no-chrome` the session started with).
+  A new session can't take over the old tab group, so the takeover prompt lists the old tabs (from the newest tab list
+  a Chrome tool returned, `chrome://` pages left out, at most 12 shown) and tells the agent to open them again in its
+  own group. The old tabs stay open, and the new agent leaves them alone.
+
+The transcripts are read from the end, at most 64 MB of the session's and 8 MB of each of its 20 newest subagent
+transcripts. A read that fails is logged and the takeover goes on without it. `orch account <pane> N --now` adds the
+same flags to its `--resume`, without the Remote Control check and the tab list (the resumed session keeps its
+conversation). `HANDOFF_KEEP_RC=0` and `HANDOFF_KEEP_CHROME=0` turn each part off. With `HANDOFF_KEEP_RC=0` the new
+agent starts without Remote Control even if the old one was launched with the flag. `respawn.log` says what carried
+over: `carried Remote Control 'lead', Chrome with 3 tab(s)`.
 
 ### Background tasks
 

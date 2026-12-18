@@ -5,7 +5,8 @@ hooks do something else: before that happens, the agent writes down where the wo
 
 1. At 400K tokens the agent is asked for a handoff at its next stopping point.
 2. It writes one: the goal, what is done, what is next, and what to check first.
-3. A new agent starts in the same pane, reads the handoff and goes on. It keeps the name, model, flags and account.
+3. A new agent starts in the same pane, reads the handoff and goes on. It keeps the name, model, flags and account,
+   and Remote Control and Claude in Chrome (with its open tabs) if the old agent used them.
 
 The automatic takeover needs [herdr](https://herdr.dev), a terminal workspace manager for agents. Without it, you type
 `/clear` and the fresh context starts from the handoff.
