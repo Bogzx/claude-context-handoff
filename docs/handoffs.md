@@ -100,10 +100,14 @@ before the takeover and brings both back:
   argv has `--remote-control`/`--rc`. `/remote-control` typed in the session doesn't show in argv, which is why the
   transcript comes first. The relaunch drops the old flag and adds `--remote-control <name>`: the old name (from the
   flag, `--name` or the session record), else the herdr agent name. The name is always given, or the flag would take
-  the next argument as one. Once the new agent is ready, the takeover waits up to 15 s for its bridge. If none shows,
-  it sends `/remote-control <name>` once, closes a dialog that opens, and checks again; if there is still none it logs
-  that, raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
-  bridge: there it opens a panel with a disconnect option.
+  the next argument as one. Once the new agent is ready, the takeover waits up to 15 s for its bridge: a
+  `bridgeSessionId` in the new session's record, a `bridge-session` line in its transcript (both are written at
+  launch, before any prompt) or "/remote-control is active" on screen. If none shows, it sends a bare
+  `/remote-control` once (Claude Code 2.1.353 sends any words after it to the model as a prompt, so that fallback
+  gets an automatic name), closes a panel that opens with Esc, and checks again; if there is still none it logs that,
+  raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
+  bridge: there it opens a panel whose first choice disconnects. The dialog check knows that panel's "esc to close"
+  footer and the lower-case "esc to cancel" of 2.1.353's folder-trust question.
 - **Claude in Chrome.** It counts as used when the session or one of its subagents called a
   `mcp__claude-in-chrome__*` tool or ran `/chrome`. Tool lists and MCP instructions name those tools too, so a plain
   mention doesn't count. The relaunch then adds `--chrome` (in place of a `--no-chrome` the session started with).

@@ -42,10 +42,17 @@ elif args[:2] == ["agent", "list"]:
     print(json.dumps({"result": {"agents": [a for a in [agent()] if a]}}))
 elif st.get("dialog") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
     st["phase"] = "gone"  # its Enter picked "No, exit" at the trust question: Claude quit
-elif args[:2] == ["agent", "prompt"] and args[3].startswith("/remote-control "):
+elif st.get("panel") and args[:2] == ["agent", "send-keys"] and args[3] == "escape":
+    st["panel"] = False  # Esc closes Remote Control's panel and leaves it on
+elif st.get("panel") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
+    st["into_panel"] = st.get("into_panel", 0) + 1  # typed into the panel: it can disconnect
+elif args[:2] == ["agent", "prompt"] and args[3].split(" ")[0] == "/remote-control":
+    st["rc_args"] = args[3][len("/remote-control"):].strip()  # 2.1.353 sends them to the model
     if cfg.get("rc_by_command"):  # cfg "sessions": the new session's record shows the bridge
         Path(cfg["sessions"], "9.json").write_text(json.dumps(
             {"sessionId": "s2", "bridgeSessionId": "cse_2"}))
+    if cfg.get("rc_panel"):  # it was on all along: the command opens its panel
+        st["panel"] = True
 elif args[:2] == ["agent", "prompt"]:
     if args[3] == "/exit":
         st["phase"] = "old" if cfg.get("stays") else "gone"  # stays: Claude's view keeps running
@@ -60,7 +67,7 @@ elif args[:2] == ["agent", "read"]:
     if st.get("dialog"):  # cfg "screen", until someone answers it after "answer_after" reads
         st["reads"] = st.get("reads", 0) + 1
         st["dialog"] = st["reads"] <= cfg.get("answer_after", 10 ** 9)
-    print(cfg["screen"] if st.get("dialog") else "")
+    print(cfg["screen"] if st.get("dialog") else cfg["panel"] if st.get("panel") else "")
 elif args[:2] == ["pane", "process-info"]:  # cfg "shell_runs": an editor, started by someone
     print(json.dumps({"result": {"process_info": {
         "shell_pid": 10, "foreground_process_group_id": 20 if cfg.get("shell_runs") else 10}}}))
@@ -1947,9 +1954,11 @@ def test_takeover_turns_remote_control_on_when_the_flag_did_not(hook, takeover, 
     takeover()
 
     first, second = prompts(calls)
-    assert first == "/remote-control w1" and "Context handoff" in second
+    # bare: Claude Code 2.1.353 sends what follows /remote-control to the model as a prompt
+    assert first == "/remote-control" and "Context handoff" in second
+    assert json.loads((tmp_path / "bin" / "state.json").read_text())["rc_args"] == ""
     log = (hook.ROOT / "respawn.log").read_text()
-    assert "Remote Control turned on with /remote-control w1" in log
+    assert "Remote Control turned on with /remote-control" in log
     assert "respawned w1" in log
 
 
@@ -1962,12 +1971,80 @@ def test_takeover_goes_on_without_remote_control_and_says_so(hook, takeover, her
     takeover()
 
     first, second = prompts(calls)
-    assert first == "/remote-control lead" and "Context handoff" in second
+    assert first == "/remote-control" and "Context handoff" in second
     log = (hook.ROOT / "respawn.log").read_text()
     assert "no Remote Control after --remote-control" in log
     assert "respawned w1" in log and "Remote Control did not come on" in log
     events = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
     assert [e["kind"] for e in events] == ["respawn-rc", "respawn"]
+
+
+# Claude Code 2.1.353's Remote Control panel, which /remote-control opens in a session that has
+# it on (seen live 2026-12-19). Its first choice disconnects.
+RC_PANEL = """\
+  Remote Control
+
+  This session is available in the Claude mobile app and at
+  https://claude.ai/code/session_019abc.
+
+    Disconnect this session
+    Show QR code   Scan with your phone to open this session
+  \u276f Continue
+
+  \u2191/\u2193 to navigate \u00b7 enter to select \u00b7 esc to close
+"""
+
+# Claude Code 2.1.353's folder-trust question: its footer is lower case (seen live 2026-12-19).
+TRUST_2_1_353 = """\
+ Trust this folder?
+
+ /tmp/work
+
+ Files here can run code without asking. Learn more
+
+ \u276f No, exit
+   Yes, I trust this folder
+
+ enter to confirm \u00b7 esc to cancel
+"""
+
+
+@pytest.mark.parametrize("screen", [TRUST_NARROW, TRUST_2_1_353, RC_PANEL])
+def test_dialog_shown_knows_claude_codes_dialogs(hook, screen):
+    assert hook.dialog_shown(screen)
+
+
+@pytest.mark.parametrize("screen", ["", "\u276f \n  p1 | Haiku 5.5 | tokens 0\n  esc to interrupt",
+                                    "  /remote-control is active \u00b7 Continue here"])
+def test_dialog_shown_leaves_a_plain_screen_alone(hook, screen):
+    assert not hook.dialog_shown(screen)
+
+
+def test_a_takeover_never_types_into_a_lower_case_trust_question(hook, takeover, herdr_stub,
+                                                                  monkeypatch):
+    calls, configure = herdr_stub
+    configure(new="idle", screen=TRUST_2_1_353)  # nobody answers it
+    clock = iter(range(0, 10 ** 6, 5))
+    monkeypatch.setattr(hook.time, "time", lambda: float(next(clock)))
+
+    assert hook.respawn(takeover.job) is False
+
+    assert prompts(calls) == [] and not [c for c in calls() if c[:2] == ["agent", "send-keys"]]
+
+
+def test_takeover_closes_the_remote_control_panel_before_prompting(hook, takeover, herdr_stub,
+                                                                  tmp_path):
+    calls, configure = herdr_stub
+    configure(rc_panel=True, panel=RC_PANEL)  # on, but nothing the hook reads shows it
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+    takeover.job["carry"] = {"rc": "lead"}
+
+    takeover()
+
+    state = json.loads((tmp_path / "bin" / "state.json").read_text())
+    assert not state.get("panel") and not state.get("into_panel")
+    assert ["agent", "send-keys", PANE, "escape"] in calls()
+    assert "Context handoff" in prompts(calls)[-1]
 
 
 def test_takeover_without_carry_sends_no_remote_control(hook, takeover, herdr_stub):

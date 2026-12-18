@@ -697,6 +697,14 @@ def relaunch_args(argv, model, effort):
     return out + (["--model", model] if model else []) + (["--effort", effort] if effort else [])
 
 
+def dialog_shown(screen):
+    """Whether the screen ends with one of Claude Code's dialogs: its footer ends "Esc to cancel"
+    (2.1.318), "esc to cancel" (2.1.353's folder trust) or "esc to close" (2.1.353's Remote
+    Control panel, whose first choice disconnects). Words, not lines: a narrow pane wraps it."""
+    tail = " ".join(screen.split()[-8:]).lower()
+    return "esc to cancel" in tail or "esc to close" in tail
+
+
 def keep(name):
     """Whether the HANDOFF_KEEP_* setting `name` is on (the default)."""
     return os.environ.get(name, "").strip().lower() not in ("0", "false", "no", "off")
@@ -1053,8 +1061,7 @@ def respawn(job):
             return True
         out = herdr("agent", "read", pane, "--source", "visible", "--lines", "40", "--format",
                     "text", timeout=20)
-        words = (out.stdout or "").split() if out.returncode == 0 else []
-        return "Esc to cancel" in " ".join(words[-8:])  # words: a narrow pane wraps the line
+        return out.returncode == 0 and dialog_shown(out.stdout or "")
 
     def ready():
         """The new agent is idle and shows no dialog."""
@@ -1091,8 +1098,9 @@ def respawn(job):
                 f"{'running' if alive() else 'gone'})")
 
     def rc_on(config, session):
-        """Whether the new session shows a Remote Control bridge: in its session record, its
-        transcript (not written before its first prompt) or on screen."""
+        """Whether the new session shows a Remote Control bridge: in its session record
+        (bridgeSessionId), its transcript (a bridge-session line, written at launch) or on
+        screen ("/remote-control is active")."""
         if session_file(config, session=session).get("bridgeSessionId"):
             return True
         if any(bridge(t) for t in Path(config).glob(f"projects/*/{session}.jsonl")):
@@ -1104,9 +1112,10 @@ def respawn(job):
 
     def keep_rc(rc_name):
         """Check that the new agent has Remote Control on, and turn it on with /remote-control
-        once if it doesn't. Typed into a session that has it on, that command opens a panel
-        instead, so it is sent only after a wait shows no bridge, and a dialog it opens is closed.
-        A failure is reported; the takeover goes on."""
+        once if it doesn't. The command goes bare: Claude Code 2.1.353 sends what follows it to
+        the model as a prompt. Typed into a session that has it on, it opens a panel whose first
+        choice disconnects, so it is sent only after a wait shows no bridge, and the panel is
+        closed with Esc. A failure is reported; the takeover goes on."""
         config = job.get("env", {}).get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
         session = ((pane_agent() or {}).get("agent_session") or {}).get("value")
 
@@ -1119,15 +1128,15 @@ def respawn(job):
 
         if wait():
             return ""
-        herdr("agent", "prompt", pane, f"/remote-control {rc_name}")
+        herdr("agent", "prompt", pane, "/remote-control")
         time.sleep(2)
         if at_dialog():
             herdr("agent", "send-keys", pane, "escape")
         if wait():
-            say(f"Remote Control turned on with /remote-control {rc_name}")
+            say(f"Remote Control turned on with /remote-control (not named {rc_name!r})")
             return ""
-        text = (f"the new agent has no Remote Control after --remote-control and "
-                f"/remote-control {rc_name}; turn it on in the pane")
+        text = (f"the new agent has no Remote Control after --remote-control {rc_name} and "
+                "/remote-control; turn it on in the pane")
         say(text)
         herdr("notification", "show", "Takeover without Remote Control", "--body",
               f"{pane}: {text}")
