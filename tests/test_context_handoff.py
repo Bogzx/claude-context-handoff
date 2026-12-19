@@ -51,6 +51,8 @@ elif args[:2] == ["agent", "prompt"] and args[3].split(" ")[0] == "/remote-contr
     if cfg.get("rc_by_command"):  # cfg "sessions": the new session's record shows the bridge
         Path(cfg["sessions"], "9.json").write_text(json.dumps(
             {"sessionId": "s2", "bridgeSessionId": "cse_2"}))
+    if cfg.get("blocked_after_rc"):  # a dialog with a footer at_dialog doesn't know
+        st["new"] = "blocked"
     if cfg.get("rc_panel"):  # it was on all along: the command opens its panel
         st["panel"] = True
     if "panel_after" in cfg:  # the panel shows after this many screen reads
@@ -2233,6 +2235,32 @@ def test_takeover_never_prompts_into_a_panel_that_esc_does_not_close(hook, takeo
     lineage = Path(takeover.job["dir"])
     assert (lineage / "gen-01.md").exists() and record_of(hook)["tries"] == 1  # the watchdog's
     assert "at a dialog" in (hook.ROOT / "respawn.log").read_text()
+
+
+def test_takeover_never_prompts_an_agent_that_stays_blocked(hook, takeover, herdr_stub, tmp_path):
+    calls, configure = herdr_stub
+    configure(blocked_after_rc=True)  # herdr says blocked; the screen shows no known footer
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+    takeover.job["carry"] = {"rc": "lead"}
+
+    assert hook.respawn(takeover.job) is False
+
+    after = calls()[calls().index(["agent", "prompt", PANE, "/remote-control"]) + 1:]
+    assert not [c for c in after if c[:2] == ["agent", "prompt"]]
+    assert not [c for c in after if c[:2] == ["agent", "send-keys"] and c[3] == "enter"]
+    assert record_of(hook)["tries"] == 1  # the handoff stays saved for the watchdog
+    assert "not sent" in (hook.ROOT / "respawn.log").read_text()
+
+
+def test_an_ordinary_takeover_passes_the_prompt_gate_at_once(hook, takeover, herdr_stub):
+    calls, _ = herdr_stub
+
+    takeover()
+
+    made = calls()
+    gate = made[made.index(["agent", "rename", PANE, "w1"]) + 1:]
+    gate = gate[:next(i for i, c in enumerate(gate) if c[:2] == ["agent", "prompt"])]
+    assert len([c for c in gate if c[:2] == ["agent", "read"]]) <= 1  # one ready check
 
 
 def test_takeover_without_carry_sends_no_remote_control(hook, takeover, herdr_stub):

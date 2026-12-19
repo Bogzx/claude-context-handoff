@@ -1384,7 +1384,7 @@ def respawn(job):
                 break
             time.sleep(1)
         else:
-            if at_dialog():
+            if status() == "blocked" or at_dialog():  # blocked: a dialog with a footer unknown here
                 return fail("the new agent is at a dialog that stays open, so the takeover "
                             f"prompt was not sent; handoff at {saved}")
         # A submitted prompt doesn't prove the agent started (2026-11-02: the takeover sat
