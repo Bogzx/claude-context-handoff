@@ -1995,3 +1995,25 @@ def test_the_tailnet_name_is_tailscales_self_hostname_asked_once(world, monkeypa
     monkeypatch.setattr(world.orch, "_TAILNET_NAME", [])
     monkeypatch.setattr(world.orch.subprocess, "run", lambda cmd, **kw: SimpleNamespace(stdout=""))
     assert world.orch.tailnet_name() is None
+
+
+TRUST_2_1_353 = ("Accessing workspace:\n /home/nao/Desktop/Projects/x\n\n Quick safety check: Is this a\n"
+                 " project you created or one you trust?\n\n Trust this folder?\n ❯ 1. Yes, I trust this folder\n"
+                 "   2. No, exit\n\n enter to confirm · esc to\n cancel\n")
+TRUST_2_1_318 = " ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n"
+RC_PANEL = " Remote Control\n ❯ 1. Disconnect this session\n   2. Show QR code\n\n esc to\n close\n"
+SHELL_AFTER_TRUST = TRUST_2_1_353 + "\nnao@spade:~/x$ ls\nREADME.md hooks tests\nnao@spade:~/x$ git status\nOn branch main\nnao@spade:~/x$ \n"
+
+
+@pytest.mark.parametrize("screen, expected", [
+    (TRUST_2_1_353, True), (TRUST_2_1_318, True), (SHELL_AFTER_TRUST, False), (RC_PANEL, False)])
+def test_trust_question_is_recognised_in_any_case(world, screen, expected):
+    assert world.orch.at_trust_question(screen.splitlines()) is expected
+
+
+@pytest.mark.parametrize("screen, expected", [
+    (TRUST_2_1_353, True), (TRUST_2_1_318, True), (RC_PANEL, True),
+    (SHELL_AFTER_TRUST, False), ("just a chat\n> \n", False)])
+def test_at_dialog_is_recognised_in_any_case(world, monkeypatch, screen, expected):
+    monkeypatch.setattr(world.orch, "screen_lines", lambda *a, **k: screen.splitlines())
+    assert world.orch.at_dialog(W1) is expected

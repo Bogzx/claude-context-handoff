@@ -187,7 +187,15 @@ def at_trust_question(lines):
     """Whether Claude's folder-trust question ends the screen. Its words alone don't say so: a
     pane keeps them above the shell prompt long after Claude quit."""
     words = " ".join(lines or []).split()
-    return "Esc to cancel" in " ".join(words[-8:]) and "trust this folder" in " ".join(words)
+    return dialog_footer(words) and "trust this folder" in " ".join(words).lower()
+
+
+def dialog_footer(words):
+    """Whether the last 8 of `words` end a Claude Code dialog: "Esc to cancel" (2.1.318),
+    "esc to cancel" (2.1.353's folder trust) or "esc to close" (2.1.353's Remote Control panel).
+    Words, not lines: a narrow pane wraps the footer."""
+    tail = " ".join(words[-8:]).lower()
+    return "esc to cancel" in tail or "esc to close" in tail
 
 
 def screen_lines(pane, lines, source="recent", kind="agent"):
@@ -941,7 +949,7 @@ def shell_in(pane):
 def at_dialog(pane):
     """Whether the screen ends with one of Claude's dialogs: herdr can call that idle."""
     words = " ".join(screen_lines(pane, 40, "visible") or []).split()
-    return "Esc to cancel" in " ".join(words[-8:])
+    return dialog_footer(words)
 
 
 def claude_of(pid, pane):
