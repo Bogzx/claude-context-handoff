@@ -94,8 +94,9 @@ sent to the pane reaches that session.
 
 A new session starts with Remote Control off and its own, empty Chrome tab group, so the takeover reads the old
 session and brings both back. The Stop hook reads only what goes when the old process exits: its argv and its session
-record. The transcripts stay on disk, so the detached takeover process scans them, before it sends `/exit`, outside
-the hook's time limit.
+record. The transcripts stay on disk, so the detached takeover process scans them once the old agent has exited,
+outside the hook's time limit; work the old agent did after its handoff (a first Chrome call, say) still counts. What
+it found is saved with the takeover right away, and a retry uses it again.
 
 - **Remote Control.** It counts as on when the last `bridge-session` record in the transcript has a bridge id (an
   empty id means it was turned off), else when the session record `$CLAUDE_CONFIG_DIR/sessions/<pid>.json` has one or
@@ -111,7 +112,9 @@ the hook's time limit.
   gets an automatic name), closes a panel that opens with Esc, and checks again; if there is still none it logs that,
   raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
   bridge: there it opens a panel whose first choice disconnects. Once it has sent the command, it checks for that
-  panel again before the takeover prompt, since the panel can show late, and closes it with Esc. The dialog check knows that panel's "esc to close"
+  panel again before the takeover prompt, since the panel can show late, and closes it with Esc. If a dialog is still
+  open 30 s later, the takeover sends nothing into it: it fails with the handoff saved, and the watchdog retries it as
+  for other dialogs. The dialog check knows that panel's "esc to close"
   footer and the lower-case "esc to cancel" of 2.1.353's folder-trust question.
 - **Claude in Chrome.** It counts as used when the session or one of its subagents called a
   `mcp__claude-in-chrome__*` tool or ran `/chrome`. Tool lists and MCP instructions name those tools too, so a plain

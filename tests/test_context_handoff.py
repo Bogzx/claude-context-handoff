@@ -43,7 +43,7 @@ elif args[:2] == ["agent", "list"]:
 elif st.get("dialog") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
     st["phase"] = "gone"  # its Enter picked "No, exit" at the trust question: Claude quit
 elif st.get("panel") and args[:2] == ["agent", "send-keys"] and args[3] == "escape":
-    st["panel"] = False  # Esc closes Remote Control's panel and leaves it on
+    st["panel"] = bool(cfg.get("panel_sticky"))  # Esc closes the panel and leaves RC on
 elif st.get("panel") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
     st["into_panel"] = st.get("into_panel", 0) + 1  # typed into the panel: it can disconnect
 elif args[:2] == ["agent", "prompt"] and args[3].split(" ")[0] == "/remote-control":
@@ -2012,23 +2012,48 @@ def test_backwards_reads_every_line_newest_first(hook, tmp_path, data):
             assert all(x in whole for x in hook.backwards(path, limit, chunk=chunk))
 
 
-def test_takeover_scans_the_transcripts_before_the_old_agent_exits(hook, takeover, herdr_stub,
-                                                                   monkeypatch):
+def test_takeover_scans_the_transcripts_once_the_old_agent_is_out(hook, takeover, herdr_stub,
+                                                                  monkeypatch):
     calls, _ = herdr_stub
-    jsonl(Path(takeover.job["transcript"]), [bridge_entry(True), chrome_call("t1")])
+    transcript = jsonl(Path(takeover.job["transcript"]), [bridge_entry(True)])
     takeover.job["rc_hint"] = {"on": False, "name": None}
     seen = []
     chrome_state = hook.chrome_state
     monkeypatch.setattr(hook, "chrome_state",
                         lambda t: seen.append(len(prompts_and_exits(calls))) or chrome_state(t))
 
+    def sleep(seconds):  # the old agent's last work, while the takeover waits for its turn end
+        if seconds == 3:
+            append(transcript, json.dumps(chrome_call("t1")) + "\n")
+
+    monkeypatch.setattr(hook.time, "sleep", sleep)
+
     takeover()
 
-    assert seen == [0]  # before /exit
+    assert seen == [1]  # after /exit
     [command] = [c[3] for c in calls() if c[:2] == ["pane", "run"]]
     assert command.endswith("--remote-control w1 --chrome")
     assert "carried Remote Control '', Chrome with 0 tab(s)" in (  # '': the agent's name
         hook.ROOT / "respawn.log").read_text()
+
+
+def test_the_carry_is_recorded_before_the_launch_and_a_retry_reuses_it(hook, takeover,
+                                                                       herdr_stub, monkeypatch):
+    calls, configure = herdr_stub
+    jsonl(Path(takeover.job["transcript"]), [bridge_entry(True), chrome_call("t1")])
+    takeover.job["rc_hint"] = {"on": False, "name": None}
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock.__setitem__(0, clock[0] + 5) or clock[0])
+    configure(launch_fails=True)
+    assert hook.respawn(takeover.job) is False
+    assert record_of(hook)["carry"] == {"rc": "", "chrome": []}
+    configure()
+    monkeypatch.setattr(hook, "capture", lambda *a: pytest.fail("scanned again"))
+
+    assert hook.respawn(dict(record_of(hook), retry=True)) is True
+
+    [_, command] = [c[3] for c in calls() if c[:2] == ["pane", "run"]]
+    assert command.endswith("--remote-control w1 --chrome")
 
 
 def prompts_and_exits(calls):
@@ -2191,6 +2216,23 @@ def test_takeover_closes_a_remote_control_panel_that_shows_late(hook, takeover, 
     assert not state.get("panel") and not state.get("into_panel")
     assert ["agent", "send-keys", PANE, "escape"] in calls()
     assert "Context handoff" in prompts(calls)[-1]
+
+
+def test_takeover_never_prompts_into_a_panel_that_esc_does_not_close(hook, takeover, herdr_stub,
+                                                                     tmp_path):
+    calls, configure = herdr_stub
+    configure(rc_panel=True, panel_sticky=True, panel=RC_PANEL)
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+    takeover.job["carry"] = {"rc": "lead"}
+
+    assert hook.respawn(takeover.job) is False
+
+    state = json.loads((tmp_path / "bin" / "state.json").read_text())
+    assert not state.get("into_panel")  # neither the prompt nor an Enter went into it
+    assert not [p for p in prompts(calls) if "Context handoff" in p]
+    lineage = Path(takeover.job["dir"])
+    assert (lineage / "gen-01.md").exists() and record_of(hook)["tries"] == 1  # the watchdog's
+    assert "at a dialog" in (hook.ROOT / "respawn.log").read_text()
 
 
 def test_takeover_without_carry_sends_no_remote_control(hook, takeover, herdr_stub):

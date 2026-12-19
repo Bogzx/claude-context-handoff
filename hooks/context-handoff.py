@@ -206,6 +206,7 @@ SUBAGENT_LIMIT = 8 << 20  # the most of each subagent transcript read for Chrome
 SUBAGENT_FILES = 20  # the newest subagent transcripts read for Chrome
 TABS_SHOWN = 12  # tabs listed in the takeover prompt
 RC_WAIT = 15  # seconds the new agent has to show its Remote Control bridge
+PROMPT_WAIT = 30  # seconds a takeover prompt waits for the new agent to be ready
 TAB = re.compile(r'^\s*\u2022\s*tabId\s+\d+:\s*"(.*)"\s+\("([^"]*)"\)\s*$', re.M)
 
 
@@ -1262,8 +1263,6 @@ def respawn(job):
             # No agent doesn't mean a free pane: an editor can have started there since.
             if not there and orch_os.shell_in(herdr, pane) != "free":
                 return postpone("the pane's shell isn't waiting for a command")
-            if "carry" not in job:  # the attempt before died first: the transcripts stay
-                job["carry"] = capture(job.get("transcript"), job.get("rc_hint"), say)
         else:
             there = None
             agent = json.loads(herdr("agent", "get", pane).stdout)["result"]["agent"]
@@ -1280,13 +1279,15 @@ def respawn(job):
                                              or Path.home() / ".claude", pid)
                 except Exception as e:  # noqa: BLE001 never let this stop the switch
                     say(f"could not read the session record: {e!r}")
-            if "carry" not in job:  # the transcripts stay on disk; scanned before the exit
-                job["carry"] = capture(job.get("transcript"), job.get("rc_hint"), say)
-                if not resume:
-                    record(trying=time.time())  # a retry reuses it
             stopped = leave()
             if stopped is not None:
                 return stopped
+        # Scanned once the old agent is out, so its last work counts: the transcripts outlive
+        # it, and what dies with it (rc_hint) was read before. Recorded at once: a retry reuses it.
+        if "carry" not in job:
+            job["carry"] = capture(job.get("transcript"), job.get("rc_hint"), say)
+            if not resume:
+                record(trying=time.time())
         time.sleep(1)
         carry = job.get("carry") or {}
         # Remote Control's name: the old one, else the agent's
@@ -1376,6 +1377,16 @@ def respawn(job):
         prompt = NEXT_PROMPT.format(reading=log_reading(lineage), path=saved,
                                     log=lineage / "decisions.md",
                                     extra=takeover_notes(pane, goal, carry.get("chrome")))
+        # A dialog left on screen (Remote Control's panel, say, that Esc didn't close) would
+        # take the prompt's Enter as its answer: the first choice of that panel disconnects.
+        for _ in range(PROMPT_WAIT):
+            if ready():
+                break
+            time.sleep(1)
+        else:
+            if at_dialog():
+                return fail("the new agent is at a dialog that stays open, so the takeover "
+                            f"prompt was not sent; handoff at {saved}")
         # A submitted prompt doesn't prove the agent started (2026-11-02: the takeover sat
         # unstarted for 9 hours). Check, press Enter if the text is still in the input box,
         # then send it once more before giving up loudly.
