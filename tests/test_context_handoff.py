@@ -83,6 +83,9 @@ def hook(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "ROOT", tmp_path / "handoffs")
     monkeypatch.setattr(module, "IN_HERDR", False)
+    # `pytest -p ...`, or tests started by a `claude -p`, would read as headless
+    module.real_headless = module.headless
+    monkeypatch.setattr(module, "headless", lambda: False)
     return module
 
 
@@ -963,6 +966,23 @@ def test_the_status_file_keeps_the_report_and_records_the_account(hook, run, mon
     assert status["report"] == {"summary": "fixed #12"} and status["account"] == "2"
     assert status["pid"] == os.getpid() and status["relaunch"][-2:] == ["--effort", "high"]
     assert status["relaunch"][-4:-2] == ["--model", "claude-opus-5-5"]
+
+
+@pytest.mark.parametrize("flags, ignored", [
+    (["-p", "--model", "sonnet"], True), (["--print"], True), (["--model", "sonnet"], False)])
+def test_a_headless_claude_leaves_the_pane_it_was_started_from_alone(hook, run, monkeypatch, flags,
+                                                                     ignored):
+    monkeypatch.setattr(hook, "IN_HERDR", True)
+    monkeypatch.setenv("HERDR_PANE_ID", PANE)
+    monkeypatch.setattr(hook, "headless", hook.real_headless)
+    monkeypatch.setattr(hook, "claude_pid", os.getpid)
+    monkeypatch.setattr(hook.orch_os, "argv", lambda pid: ["claude", *flags])
+
+    run("SessionStart", source="startup")
+    notice = run("PostToolUse", tokens=450_000)
+
+    assert hook.status_path(PANE).exists() is not ignored
+    assert (notice is None) is ignored
 
 
 def test_context_tokens_are_recorded_at_session_start_and_during_the_turn(hook, run, monkeypatch):

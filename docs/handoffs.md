@@ -12,7 +12,8 @@ The details behind the [README](../README.md). "The owner" is the person the age
 
 The notices are added as context after a tool call (PostToolUse) or block the Stop at the end of a turn. A Stop is
 blocked at most once per stage while the handoff is still unwritten. Subagents are ignored; only the main
-conversation is tracked.
+conversation is tracked. Headless runs (`claude -p`) are ignored too: they have no next turn, and one started by the agent in a
+pane inherits its `HERDR_PANE_ID`, so a takeover would replace that agent.
 
 The token count is the input side of the latest main-chain API call in the transcript
 (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`). After a compaction it reads 0 until the
@@ -197,7 +198,7 @@ the repo. Per-project overrides cover the exceptions.
 - A flag that takes several values (`--add-dir a b`) loses all but the first.
 - A hook can't run `/clear` or `/compact`, so outside herdr the user runs `/clear`.
 - `herdr agent start` can't take an env prefix, which is why the relaunch uses `herdr pane run`.
-- A `claude` started from inside a taken-over agent (for example `claude -p`) inherits `HANDOFF_LINEAGE` and would
+- An interactive `claude` started from inside a taken-over agent inherits `HANDOFF_LINEAGE` and would
   write into the same lineage if it ever reached the threshold.
 - A session that was between its notice and its takeover when the new layout was installed gets the notice again
   with the new paths. A pending handoff it wrote in the flat layout stays where it is.

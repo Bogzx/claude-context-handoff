@@ -639,6 +639,16 @@ def claude_pid():
     return None
 
 
+def headless():
+    """Whether this is a `claude -p` run. It has no next turn to take over, and one started by the
+    agent in a pane inherits HERDR_PANE_ID: on 2026-12-20 its handoff made that agent exit."""
+    pid = claude_pid()
+    try:
+        return bool(pid) and any(a in ("-p", "--print") for a in orch_os.argv(pid)[1:])
+    except OSError:
+        return False
+
+
 def relaunch_args(argv, model, effort):
     out, found, i = [], {}, 0
     while i < len(argv):
@@ -1386,6 +1396,8 @@ def main():
         return request_handoff(json.loads(sys.argv[2]))
     data = json.load(sys.stdin)
     if data.get("agent_id"):  # subagents have their own context; this tracks the main one
+        return
+    if headless():
         return
     event = data.get("hook_event_name")
     if IN_HERDR and event in ("Stop", "SessionStart"):
