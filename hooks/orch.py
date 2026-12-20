@@ -944,10 +944,11 @@ def at_dialog(pane):
     return "Esc to cancel" in " ".join(words[-8:])
 
 
-def claude_of(pid, pane):
-    """Whether pid is a claude in this pane: pids get reused."""
+def claude_of(pid, pane, agent=None):
+    """Whether pid is a claude (or the named agent) in this pane: pids get reused."""
     try:
-        return is_claude(pid) and orch_os.environ(pid).get("HERDR_PANE_ID") == pane
+        found = orch_os.comm(int(pid)) == agent if agent else is_claude(pid)
+        return found and orch_os.environ(pid).get("HERDR_PANE_ID") == pane
     except OSError:
         return False
 
@@ -975,7 +976,8 @@ def retry_step(rec, agent, at):
             return "drop"
         if not idle or turn.get("background_tasks"):
             return "wait"
-        if not claude_of(rec["pid"], pane):  # opened again: its next turn end comes first
+        # Opened again: its next turn end comes first.
+        if not claude_of(rec["pid"], pane, rec.get("agent")):
             if (turn.get("event") != "Stop" or (turn.get("time") or 0) <= failed
                     or not claude_of(turn.get("pid"), pane)):
                 return "wait"
@@ -986,6 +988,8 @@ def retry_step(rec, agent, at):
                     env["CLAUDE_CONFIG_DIR"] = str(account_dir(turn["account"]))
                 rec["env"] = env
         return "go"
+    if rec.get("agent") and not session:  # agy has no session before its first prompt
+        return "go" if idle and orch_os.started_for(rec["agent"], pane, rec["dir"]) else "drop"
     state = load(ROOT / "state" / f"{session}.json")
     ours = (session != rec.get("session") and state.get("dir") == rec["dir"]
             and "respawned" not in state)  # as in an older session of the lineage, opened again

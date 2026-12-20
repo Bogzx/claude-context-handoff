@@ -10,7 +10,7 @@ if [ $# -eq 0 ]; then
     MINGW*|MSYS*|CYGWIN*) exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 ;;
   esac
 fi
-hooks=(hooks/context-handoff.py hooks/context-handoff-install.py hooks/orch.py hooks/orch_mcp.py
+hooks=(hooks/context-handoff.py hooks/context-handoff-agy.py hooks/context-handoff-install.py hooks/orch.py hooks/orch_mcp.py
        hooks/orch_usage.py hooks/orch_os.py hooks/orch_review.py hooks/orch_discord.py)
 units=(systemd/orch-watchdog.service systemd/orch-watchdog.timer
        systemd/orch-discord.service systemd/orch-discord.timer)

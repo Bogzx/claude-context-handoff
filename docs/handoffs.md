@@ -101,6 +101,17 @@ the new agent can recreate them.
 For an orchestrator this means its `orch wait`: it stops it, and the new orchestrator re-arms it. The `orch` run
 itself is keyed by pane and carries over.
 
+## Antigravity CLI
+
+The same handoffs work for Google's `agy`. `context-handoff-agy.py` translates its hooks and transcript, and the takeover and its retries are the ones above. What differs:
+
+- The notice comes before a model call (`PreInvocation`), since agy's `PostToolUse` can't add context.
+- The takeover starts `agy` again with its flags and live model, without the old conversation and first prompt.
+- `agy -p`, subagents, and Antigravity's App and IDE are left alone, though the App and IDE read the same `hooks.json`.
+- agy has no hook for a compaction. A context that fell below half the threshold after a notice counts as one.
+- `orch` gets no turn ends or reports from agy, so don't make one the orchestrator or a worker of a run. Account
+  switching and `/goal` are Claude Code's only.
+
 ## Outside herdr
 
 There is no takeover. The user is told the handoff is ready. On `/clear` or after a compaction, SessionStart injects

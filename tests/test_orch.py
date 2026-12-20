@@ -1000,6 +1000,25 @@ def test_a_takeover_that_needs_no_retry_is_dropped(world, failed, setup):
     assert failed.spawned == [] and not failed.path.exists()
 
 
+@pytest.mark.parametrize("ours", [True, False])
+def test_an_unprompted_agy_is_retried_only_if_its_takeover_started_it(world, failed, monkeypatch,
+                                                                      ours):
+    failed.consumed(agent="agy")
+    world.agent(W1, "idle")
+    world.agents[W1]["agent_session"] = None  # agy has none before its first prompt
+    monkeypatch.setattr(world.orch.orch_os, "started_for", lambda *a: ours)
+    world.run("watchdog")
+    assert len(failed.spawned) == ours and failed.path.exists() == ours
+
+
+def test_an_agy_that_would_not_exit_is_retried(world, failed, monkeypatch):
+    failed.write(agent="agy", pid=77)
+    world.agent(W1, "idle")
+    monkeypatch.setattr(world.orch.orch_os, "comm", lambda pid: "agy")
+    world.run("watchdog")
+    assert len(failed.spawned) == 1
+
+
 def test_the_lead_gets_no_nudge_while_its_takeover_is_retried(world, failed):
     start_run(world)
     failed.consumed()

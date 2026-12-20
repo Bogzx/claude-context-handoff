@@ -54,6 +54,11 @@ If your model's window is 200K, the default thresholds never fire. Set lower one
 
 To remove everything but your handoffs and logs, run `./uninstall.sh` (on Windows, see [uninstall](docs/install.md#uninstall)).
 
+## Antigravity CLI
+
+If Google's `agy` is installed, the installer sets up the same handoffs and takeovers for it
+([what differs](docs/handoffs.md#antigravity-cli)).
+
 ## Optional: several agents at once
 
 These need herdr.

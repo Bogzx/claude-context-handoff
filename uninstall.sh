@@ -19,7 +19,7 @@ fi
 if [ -f ~/.claude/hooks/context-handoff-install.py ]; then
   python3 ~/.claude/hooks/context-handoff-install.py --remove
 fi
-rm -f ~/.claude/hooks/context-handoff.py ~/.claude/hooks/context-handoff-install.py \
+rm -f ~/.claude/hooks/context-handoff.py ~/.claude/hooks/context-handoff-agy.py ~/.claude/hooks/context-handoff-install.py \
       ~/.claude/hooks/orch.py ~/.claude/hooks/orch_*.py ~/.local/bin/orch
 rm -rf ~/.claude/skills/orchestrate ~/.claude/skills/worker
 echo "removed; sessions that run now keep the hooks in their settings until they restart"

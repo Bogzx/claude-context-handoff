@@ -164,6 +164,18 @@ def environ(pid):
                 if "=" in x)
 
 
+def started_for(name, pane, lineage):
+    """Whether a takeover of this lineage started a process with this name in the pane."""
+    for pid in named(name):
+        try:
+            env = environ(pid)
+        except OSError:
+            continue
+        if env.get("HERDR_PANE_ID") == pane and env.get("HANDOFF_LINEAGE") == lineage:
+            return True
+    return False
+
+
 def spawn_detached(command, **kw):
     """Start a process that outlives this one and the claude above it. On Windows it keeps a hidden
     console, so the herdr calls it makes don't each flash a window, and leaves claude's job object

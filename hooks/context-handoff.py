@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Context handoff hook for Claude Code (PostToolUse, Stop, SessionStart).
+"""Context handoff hook for Claude Code (PostToolUse, Stop, SessionStart). context-handoff-agy.py
+uses it for the Antigravity CLI.
 
 Past HANDOFF_SOFT_TOKENS the agent is told to write a handoff at its next logical
 stopping point; past HANDOFF_URGENT_TOKENS (default: 50K before auto-compaction) it is
@@ -705,7 +706,12 @@ def start_respawn(data, lineage, model):
            "reason": (switch or {}).get("reason"),
            "session": data.get("session_id"), "transcript": data.get("transcript_path"),
            "created": time.time()}
-    path = takeover_path(pane)  # kept from the start: no second one begins while it runs
+    return launch(job)
+
+
+def launch(job):
+    """Start the takeover `job`, detached. False when one is already under way in its pane."""
+    path = takeover_path(job["pane"])  # kept from the start: no second one begins while it runs
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_name(".lock"), "w") as lock:  # shared with the watchdog
         orch_os.lock(lock)
@@ -722,9 +728,11 @@ def respawn(job):
     """Detached: replace the agent in job["pane"] with a fresh one seeded with the handoff.
     With job["resume"] (`orch account <pane> N --now`, run in the foreground): restart the idle
     agent as `claude-acc N --resume <session>` instead, with no handoff. True if it worked.
-    With job["retry"] (the watchdog, after a failure): go on from where that one stopped."""
+    With job["retry"] (the watchdog, after a failure): go on from where that one stopped.
+    job["agent"] is the agent's process name when it isn't claude, job["command"] what starts it."""
     pane, pid = job["pane"], job["pid"]
     resume, account = job.get("resume"), job.get("account")
+    program = job.get("agent") or "claude"
     herdr_bin = shutil.which("herdr") or str(Path.home() / ".local" / "bin" / "herdr")
     log = ROOT / "respawn.log"
     what = "Account switch" if resume else "Handoff respawn"
@@ -739,7 +747,7 @@ def respawn(job):
                               errors="replace", timeout=timeout, check=False)
 
     def alive():
-        return orch_os.comm(pid) == "claude"
+        return orch_os.comm(pid) == program
 
     def record(**fields):
         kept = {k: v for k, v in job.items() if k not in ("retry", "trying")}
@@ -814,12 +822,14 @@ def respawn(job):
         to cancel", "Esc to cancel · Tab to amend"), or is its agents view. herdr can call a
         new agent idle while it shows the folder-trust question of another account, and typing
         there answers it: on 2026-11-05 a takeover prompt's Enter picked "No, exit" and Claude
-        quit."""
+        quit. agy's dialogs, its first-run screens among them, end with "↑/↓ Navigate · ..."."""
         if in_agents_view():
             return True
         out = herdr("agent", "read", pane, "--source", "visible", "--lines", "40", "--format",
                     "text", timeout=20)
         words = (out.stdout or "").split() if out.returncode == 0 else []
+        if program == "agy":  # its own status line can follow the keys
+            return "↑/↓ Navigate" in " ".join(words[-20:])
         return "Esc to cancel" in " ".join(words[-8:])  # words: a narrow pane wraps the line
 
     def ready():
@@ -827,7 +837,7 @@ def respawn(job):
         return status() in ("idle", "done") and not at_dialog()
 
     def in_this_pane():
-        """Whether pid is still the pane's claude: hours later it can be another pane's."""
+        """Whether pid is still the pane's agent: hours later it can be another pane's."""
         try:
             return alive() and orch_os.environ(pid).get("HERDR_PANE_ID") == pane
         except OSError:
@@ -837,6 +847,8 @@ def respawn(job):
         """Whether the agent in the pane is the one a failed attempt started, not prompted yet. An
         older session of the lineage, opened again, has "respawned" in its state."""
         session = (agent.get("agent_session") or {}).get("value")
+        if not session and program != "claude":  # agy has no session before its first prompt
+            return orch_os.started_for(program, pane, job["dir"])
         turn = load(status_path(pane))
         worked = turn.get("session") == session and turn.get("event") == "Stop"
         state = load(ROOT / "state" / f"{session}.json")
@@ -853,7 +865,7 @@ def respawn(job):
         """What is in the pane, for the log."""
         agent = agent or {}
         return (f" (session {(agent.get('agent_session') or {}).get('value')}, "
-                f"{agent.get('agent_status')}, {agent.get('terminal_title')!r}; claude {pid} is "
+                f"{agent.get('agent_status')}, {agent.get('terminal_title')!r}; {program} {pid} is "
                 f"{'running' if alive() else 'gone'})")
 
     def leave():
@@ -898,7 +910,7 @@ def respawn(job):
             if not in_this_pane():
                 break
         else:
-            return fail(f"claude pid {pid} would not exit")
+            return fail(f"{program} pid {pid} would not exit")
         for _ in range(15):  # wait for herdr to release the pane
             if not pane_agent():
                 break
@@ -956,8 +968,9 @@ def respawn(job):
             # account that claude-acc selected (or the one queued by orch account), and the
             # lineage, for this session only.
             env = job.get("env", {})
-            argv = ["claude", *job["args"]]
-            if "CLAUDE_CONFIG_DIR" not in env:  # unset means account 1: drop the shell's export
+            argv = job.get("command") or ["claude", *job["args"]]
+            # Unset means account 1: drop the shell's export.
+            if program == "claude" and "CLAUDE_CONFIG_DIR" not in env:
                 argv = orch_os.without_env("CLAUDE_CONFIG_DIR", argv)
             command = orch_os.pane_line(pane, env, argv)
         if not there:  # a retry can find its new agent up, only without its prompt
@@ -1009,6 +1022,8 @@ def respawn(job):
         goal = active_goal(job.get("transcript") or "")
         prompt = NEXT_PROMPT.format(reading=log_reading(lineage), path=saved,
                                     log=lineage / "decisions.md", extra=takeover_notes(pane, goal))
+        if program == "agy":
+            prompt = prompt.replace("the Read tool", "the read_file tool")
         # A submitted prompt doesn't prove the agent started (2026-11-02: the takeover sat
         # unstarted for 9 hours). Check, press Enter if the text is still in the input box,
         # then send it once more before giving up loudly.

@@ -26,6 +26,10 @@ whenever it changes them. It adds:
 - `hooks`: `python3 ~/.claude/hooks/context-handoff.py` on SessionStart (matcher `^(startup|clear|compact)$`),
   PostToolUse and Stop. Existing hooks are left alone.
 
+With the Antigravity CLI installed (`agy` on PATH, or `~/.gemini/antigravity-cli`), it also adds a `context-handoff` entry to
+`~/.gemini/config/hooks.json` (see [Antigravity CLI](handoffs.md#antigravity-cli)). Run the install again if you add agy later.
+For takeovers, install herdr's integration too: `herdr integration install antigravity-cli`.
+
 Running sessions pick up the settings at their next start.
 
 Account 2 shares the hooks and settings: `claude-acc` symlinks `~/.claude-2/settings.json` and `~/.claude-2/hooks`

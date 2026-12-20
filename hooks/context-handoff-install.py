@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Merge the context-handoff hooks and env into ~/.claude/settings.json (idempotent). With --remove,
-take them out again. An env value that is already there is the user's, and stays.
+take them out again. An env value that is already there is the user's, and stays. Where the
+Antigravity CLI is installed, its hooks go into ~/.gemini/config/hooks.json.
 
 Deploy or update another machine from this one:
   scp ~/.claude/hooks/context-handoff*.py HOST:.claude/hooks/ &&
@@ -58,3 +59,23 @@ for profile in PROFILES:
                 f"settings.json.bak-{time.strftime('%Y%m%d-%H%M%S')}"))
         SETTINGS.write_text(after)
         print(f"{SETTINGS}: updated")
+
+# Antigravity's App and IDE read this file too: the hook itself leaves them alone.
+AGY = Path.home() / ".gemini" / "config" / "hooks.json"
+AGY_COMMAND = COMMAND.replace("context-handoff.py", "context-handoff-agy.py")
+before = AGY.read_text(encoding="utf-8") if AGY.exists() else ""
+agy = json.loads(before or "{}")
+agy.pop("context-handoff", None)
+if not REMOVE and (shutil.which("agy") or (Path.home() / ".gemini" / "antigravity-cli").is_dir()):
+    agy["context-handoff"] = {
+        event: [{"type": "command", "command": f"{AGY_COMMAND} {event}", "timeout": 20}]
+        for event in ("SessionStart", "PreInvocation", "Stop")}
+if agy != json.loads(before or "{}"):
+    AGY.parent.mkdir(parents=True, exist_ok=True)
+    if before:
+        shutil.copy2(AGY, AGY.with_name(f"hooks.json.bak-{time.strftime('%Y%m%d-%H%M%S')}"))
+    if agy:
+        AGY.write_text(json.dumps(agy, indent=2) + "\n", encoding="utf-8")
+    else:
+        AGY.unlink()
+    print(f"{AGY}: updated")

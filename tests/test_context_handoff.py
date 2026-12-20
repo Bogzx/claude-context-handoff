@@ -32,7 +32,8 @@ def agent():
         return {"pane_id": "w1:p1", "name": "w1", "agent_status": cfg.get("old", "idle"),
                 "agent_session": {"value": "s1"}, "terminal_title": cfg.get("title", "* w1")}
     if st["phase"] == "new":
-        return {"pane_id": "w1:p1", "agent_status": st["new"], "agent_session": {"value": "s2"},
+        return {"pane_id": "w1:p1", "agent_status": st["new"],
+                "agent_session": None if cfg.get("no_session") else {"value": "s2"},
                 "terminal_title": cfg.get("new_title", "* w1")}
     return None
 rc = 0
