@@ -38,13 +38,22 @@ At the first Stop after the handoff has been written, the hook starts a detached
    <live effort>` into the pane with `herdr pane run`;
 5. waits until the new agent is idle, restores the old name, and prompts it to read the decision log (see below), then
    the archived handoff, and continue. The prompt also names the pane's `orch` run, if it has an active one, and the
-   old session's Chrome tabs (see [Remote Control and Claude in Chrome](#remote-control-and-claude-in-chrome));
+   old session's Chrome tabs (see [Remote Control and Claude in Chrome](#remote-control-and-claude-in-chrome)).
+   If someone else's message reached the new agent first, it is already working and the takeover doesn't wait for it
+   to be idle: it sends the prompt at once, and Claude Code queues it behind that turn. The prompt then adds that both
+   hold: read the handoff first, then do what the message asks. This applies only to the takeover's own new session
+   (its state file names the lineage), never at a dialog or in the agents view. On 2026-12-19 four takeovers waited 90 s
+   for an idle agent and gave up, and those agents worked on without their handoff;
 6. checks that the new agent started working. If not, it presses Enter, then sends the prompt once more, and then
    fails loudly. On 2026-11-02 a takeover prompt was typed but never submitted, and the pane sat unstarted for 9 hours
-   while the log said "respawned";
+   while the log said "respawned". For an agent that was already working, "working" proves nothing, so the takeover
+   looks for the prompt in the new session's transcript for up to 30 s. The log says whether the agent took the prompt
+   or it is still queued. If there is no trace of it, the takeover presses Enter once, looks again and then fails; it
+   doesn't send that prompt twice;
 7. if the old session had an unmet `/goal`, sends `/goal <condition>` again. It is queued behind the takeover prompt,
    and Claude Code runs it as the command (checked live on 2026-11-05). A `/goal` is per session, so without this it
-   ended at the first takeover.
+   ended at the first takeover. If the agent was working on someone else's message and is at a dialog by then, the
+   `/goal` is not sent, and the log says so.
 
 The relaunch keeps the original command-line flags but drops the session identity (`--resume`, `--continue`,
 `--session-id`, `--fork-session`) and the old initial prompt. The model is taken from the transcript, so a `/model`
@@ -109,8 +118,10 @@ it found is saved with the takeover right away, and a retry uses it again.
   `bridgeSessionId` in the new session's record, a `bridge-session` line in its transcript (both are written at
   launch, before any prompt) or "/remote-control is active" on screen. If none shows, it sends a bare
   `/remote-control` once (Claude Code 2.1.353 sends any words after it to the model as a prompt, so that fallback
-  gets an automatic name), closes a panel that opens with Esc, and checks again; if there is still none it logs that,
-  raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
+  gets an automatic name). If that opens the Remote Control panel, Esc closes it. Then it checks again. Only an idle
+  agent without a dialog gets the command: behind a turn it would wait and open its panel later. Esc is sent only to
+  that panel, known by "Disconnect this session" and "esc to close", never to a dialog of the agent's own turn. If
+  there is still no bridge it logs that, raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
   bridge: there it opens a panel whose first choice disconnects. Once it has sent the command, it checks for that
   panel again before the takeover prompt, since the panel can show late, and closes it with Esc. If a dialog is still
   open 30 s later, the takeover sends nothing into it: it fails with the handoff saved, and the watchdog retries it as
