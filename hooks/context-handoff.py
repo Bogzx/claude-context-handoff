@@ -1163,7 +1163,28 @@ def respawn(job):
             return f"; try {tries} of {TAKEOVER_TRIES}, so it needs you"
         return f"; try {tries} of {TAKEOVER_TRIES}, the watchdog tries again when the pane is free"
 
+    def closed():
+        """Whether herdr says that the pane no longer exists. No answer doesn't count, and a pane
+        that was moved still answers to its old id."""
+        try:
+            out = herdr("pane", "get", pane, timeout=20)
+            return (out.returncode != 0
+                    and json.loads(out.stderr or out.stdout)["error"]["code"] == "pane_not_found")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return False
+
+    def end_closed():
+        """Somebody closed the pane, so nobody waits for this takeover: it ends without an alert,
+        and the watchdog has nothing to retry."""
+        takeover_path(pane).unlink(missing_ok=True)
+        text = f"the pane was closed; handoff at {job.get('saved') or Path(job['dir']) / 'handoff.md'}"
+        say("ended: " + text)
+        emit("respawn-closed", "Handoff takeover ended", f"{pane}: {text}", pane)
+        return False
+
     def fail(text):
+        if not resume and closed():
+            return end_closed()
         try:
             text += held(pane_agent())
         except Exception:  # noqa: BLE001 herdr may be what failed
@@ -1184,6 +1205,8 @@ def respawn(job):
             say("account switch refused: " + text)
             print(text, file=sys.stderr)
             return False
+        if closed():
+            return end_closed()
         if job.get("retry"):
             record()  # no failure, but the ones before it still count
         else:
@@ -1275,6 +1298,8 @@ def respawn(job):
 
     def leave_alone(agent):
         """A retry that finds another agent in the pane: nothing is left to do there."""
+        if closed():
+            return end_closed()
         say("retry dropped: another agent is in the pane" + held(agent))
         takeover_path(pane).unlink(missing_ok=True)
         return False
@@ -1346,6 +1371,8 @@ def respawn(job):
                 close_panel()
                 say(f"Remote Control turned on with /remote-control (not named {rc_name!r})")
                 return ""
+        if closed():
+            return ""  # the prompt fails next, and says so
         text = f"the new agent has no Remote Control after {tried}; turn it on in the pane"
         say(text)
         herdr("notification", "show", "Takeover without Remote Control", "--body",

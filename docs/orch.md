@@ -91,6 +91,7 @@ plus the fields of its kind:
 | `report` | the MCP `report` tool | the agent | `report` | |
 | `account` | a switch is queued, asked, resumed, done or dropped, or the default changes | the agent; null for the default | `account`; `when` (`handoff`, `idle`, `now`); `how` (`handoff`, `resume`) when a switch starts; `reason` (`spill`, `limit`) when the spill rule queued it; `session` after a resume | |
 | `account-failed`, `respawn-failed` | a switch or takeover failed | the agent | | yes |
+| `respawn-closed` | a takeover ended because its pane was closed; the body names the handoff | the agent | | |
 | `respawn` | a takeover started its fresh agent | the agent | | |
 | `respawn-dialog` | a takeover's new agent waits at a dialog | the agent | | yes |
 | `restore` | after a reboot, agents came back without their account and flags (one event for all of a pass), or herdr refused to give an agent its name back | null; the agent for a name | | for the first |

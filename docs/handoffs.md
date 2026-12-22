@@ -64,7 +64,9 @@ command starts with `env -u CLAUDE_CONFIG_DIR`: a shell that exports another acc
 
 Every takeover is logged in `~/.claude/handoffs/respawn.log` and `events.jsonl`. A failure is logged there too,
 raises a herdr notification and goes to the owner's notify command (see [Alerts](orch.md#alerts)). A postponed takeover is
-logged as `postponed: <why>`.
+logged as `postponed: <why>`. A takeover whose pane was closed ends without an alert or a retry, once herdr says that the
+pane no longer exists: `respawn.log` gets one line, `ended: the pane was closed; handoff at <path>`, and `events.jsonl` a
+`respawn-closed`. If herdr doesn't answer, or the pane is there without an agent, it is a failure.
 
 ### Failed takeovers
 
