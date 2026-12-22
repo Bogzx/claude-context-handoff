@@ -89,7 +89,7 @@ plus the fields of its kind:
 | `ask` | `orch ask` | the agent that asks | `id`, `question`, `options` (`label`, `danger`), `default`, `default_at`, `evidence`, `rule` | yes |
 | `answer` | `orch answer`, or the watchdog taking a question's default | the agent that asked | `id`, `by_default` | |
 | `report` | the MCP `report` tool | the agent | `report` | |
-| `account` | a switch is queued, asked, resumed or done, or the default changes | the agent; null for the default | `account`; `when` (`handoff`, `idle`, `now`); `how` (`handoff`, `resume`) when a switch starts; `reason` (`spill`, `limit`) when the spill rule queued it; `session` after a resume | |
+| `account` | a switch is queued, asked, resumed, done or dropped, or the default changes | the agent; null for the default | `account`; `when` (`handoff`, `idle`, `now`); `how` (`handoff`, `resume`) when a switch starts; `reason` (`spill`, `limit`) when the spill rule queued it; `session` after a resume | |
 | `account-failed`, `respawn-failed` | a switch or takeover failed | the agent | | yes |
 | `respawn` | a takeover started its fresh agent | the agent | | |
 | `respawn-dialog` | a takeover's new agent waits at a dialog | the agent | | yes |
@@ -158,17 +158,21 @@ name (default "Acct N"; `""` resets it), shown by `orch account`, `orch status -
 account 1's week or 5-hour window reaches 98%, every agent on account 1 gets a pending `--when-idle` switch to
 account 2. Only fresh data counts: a stale `usage.json` or a window that has already reset is treated as unknown.
 The rule ends when a fresh reading is under the threshold, or when the window that fired it resets. That needs no
-reading, because by then every agent may have left the account.
+reading, because by then every agent may have left the account. When the rule ends, the switches it queued that are
+still pending are dropped; an agent that is still at its usage limit keeps its switch. A switch the rule queued is also
+dropped when its agent is gone: herdr lists other agents but not this one, no claude process runs in the pane, and no
+takeover is under way or waiting for a retry there. Switches queued by hand stay.
 The trigger is pushed once (kind `spill`). An agent on account 1 whose last turn ended with Claude Code's limit
 message ("You've hit your weekly limit · resets ...", an API error `rate_limit` in the transcript) is resumed on
 account 2 at the next pass. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
 `--spill off` turns the rule off and drops the switches it queued. The rule and whether it has fired show in
 `orch account --json` and `orch status --json`.
 
-On a machine with a spill rule, a takeover starts on the pending switch's account if there is one. Otherwise it
-starts on account 2 while the rule is active, and on the default account (`orch account --default`, 1 unless set)
-once account 1 is back under the threshold. New agents should start with `claude-acc $(orch account --for-new) ...`;
-an agent started on account 1 while the rule is active is moved by the watchdog anyway.
+A takeover starts on the pending switch's account if there is one. Otherwise it stays on the account its agent runs
+on, with one exception: while the spill rule is active, an agent on account 1 is taken over on account 2. The default
+account (`orch account --default`, 1 unless set) plays no part in a takeover; it is for new agents. Those should start
+with `claude-acc $(orch account --for-new) ...`, which gives account 2 while the rule is active and the default account
+otherwise. An agent started on account 1 while the rule is active is moved by the watchdog anyway.
 
 The rule's progress shows as `spill` in `orch status --json` (when it fired, `moved` of
 `total`). Each agent also gets a `spill` entry:

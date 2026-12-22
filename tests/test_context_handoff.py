@@ -457,22 +457,40 @@ def test_state_from_the_flat_layout_gets_a_fresh_notice(hook, run):
     assert str(lineage / "handoff.md") in out["hookSpecificOutput"]["additionalContext"]
 
 
-@pytest.mark.parametrize("accounts, env", [
-    ({}, {"HANDOFF_LINEAGE": "L", "CLAUDE_CONFIG_DIR": "/home/u/.claude-2"}),  # no rule: kept
-    ({"spill": {"from": "1", "at": 98, "to": "2", "active": {"used": 98}}},
-     {"HANDOFF_LINEAGE": "L", "CLAUDE_CONFIG_DIR": "ACC2"}),  # spilling: the target
-    ({"spill": {"from": "1", "at": 98, "to": "2", "active": None}},
-     {"HANDOFF_LINEAGE": "L"}),  # after the reset: the default account, 1
-    ({"spill": {"from": "1", "at": 98, "to": "2", "active": None}, "default": "2"},
-     {"HANDOFF_LINEAGE": "L", "CLAUDE_CONFIG_DIR": "ACC2"}),
-    ({"switch": {PANE: {"account": "1", "when": "handoff"}},
-      "spill": {"from": "1", "at": 98, "to": "2", "active": {"used": 98}}},
-     {"HANDOFF_LINEAGE": "L"}),  # a queued switch wins
+def spill(active, **more):
+    return {"spill": {"from": "1", "at": 98, "to": "2", "active": {"used": 98} if active else None},
+            **more}
+
+
+def queued(account):
+    return {"switch": {PANE: {"account": account, "when": "handoff"}}}
+
+
+ON_2, ON_3 = "/home/u/.claude-2", "/home/u/.claude-3"
+
+
+@pytest.mark.parametrize("config, accounts, expected", [
+    # a queued switch wins, whatever the rule says
+    (ON_2, spill(True, **queued("1")), None),
+    (None, spill(False, **queued("2")), "ACC2"),
+    (ON_3, queued("2"), "ACC2"),
+    # the rule is active: only an agent on its `from` account moves
+    (None, spill(True), "ACC2"),
+    (ON_2, spill(True), ON_2),
+    (ON_3, spill(True), ON_3),
+    # not active, or no rule: it stays, whatever the default for new agents is
+    (ON_2, spill(False), ON_2),
+    (None, spill(False), None),
+    (None, spill(False, default="2"), None),
+    (ON_3, spill(False, default="2"), ON_3),
+    (ON_2, {}, ON_2),
+    (None, {"default": "2"}, None),
 ])
-def test_the_takeover_account_follows_the_switch_then_the_spill_rule(hook, monkeypatch,
-                                                                     accounts, env):
+def test_a_takeover_stays_on_its_account_unless_a_switch_or_the_active_rule_moves_it(
+        hook, monkeypatch, config, accounts, expected):
     monkeypatch.setenv("HERDR_PANE_ID", PANE)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/home/u/.claude-2")
+    if config:  # else unset by the fixture: account 1
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     monkeypatch.setattr(hook, "claude_pid", os.getpid)
     monkeypatch.setattr(hook, "account_dir", lambda n: "ACC" + str(n))
     started = []
@@ -482,7 +500,9 @@ def test_the_takeover_account_follows_the_switch_then_the_spill_rule(hook, monke
 
     assert hook.start_respawn({"session_id": "s1"}, Path("L"), "claude-opus-5-5")
 
-    assert json.loads(started[0][-1])["env"] == env
+    # Without CLAUDE_CONFIG_DIR the command also clears one the pane's shell exports (account 1).
+    assert json.loads(started[0][-1])["env"] == {
+        "HANDOFF_LINEAGE": "L", **({"CLAUDE_CONFIG_DIR": expected} if expected else {})}
 
 
 def test_herdr_stop_passes_the_sessions_lineage_to_the_respawn(hook, run, monkeypatch):

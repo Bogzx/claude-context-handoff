@@ -971,11 +971,12 @@ def start_respawn(data, lineage, model):
     switch = (accounts.get("switch") or {}).get(pane)
     spill = accounts.get("spill")
     # Queued by `orch account <pane> N` (or the spill rule): the fresh agent starts on account N.
-    # With a spill rule, a takeover otherwise starts on the rule's target while it is active,
-    # else on the default account (owner: until decided, this is the default).
+    # Otherwise it stays on this agent's account, unless the active spill rule moves agents off
+    # it. The default account is for new agents only (user, 2026-12-22).
+    here = account_of(os.environ.get("CLAUDE_CONFIG_DIR"))
     target = (switch["account"] if switch
-              else spill["to"] if spill and spill.get("active")
-              else accounts.get("default") or "1" if spill else None)
+              else spill["to"] if spill and spill.get("active") and here == spill["from"]
+              else None)
     if target is not None:
         env.pop("CLAUDE_CONFIG_DIR", None)
         if str(target) != "1":
