@@ -2173,6 +2173,7 @@ def boot(world, accounts, monkeypatch):
     monkeypatch.setattr(world.orch.orch_os, "argv", lambda pid: argv[pid])
     monkeypatch.setattr(world.orch.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": next(
         (p for p, (n, _) in new.items() if n == pid), W1)})
+    monkeypatch.setattr(world.orch.orch_os, "parent", lambda pid: 0)  # not this machine's processes
     boot.back, boot.new, boot.refuse = back, new, 0
     boot.renames = lambda: [c[2:] for c in called if c[:2] == ("agent", "rename")]
     return boot

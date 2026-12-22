@@ -61,7 +61,7 @@ ALERTS = "@"  # the key of the thread for alerts of no agent
 PROMPTABLE = ("idle", "done", "working")  # typing at a blocked agent would answer its dialog
 EPOCH_MS = 1420070400000  # of Discord's snowflakes
 SENT = ("ask", "account-failed", "respawn-dialog", "orch-missing", "orch-blocked", "orch-stopped",
-        "orch-not-acting", "test")
+        "orch-not-acting", "restore", "test")
 EVENT_KEYS = ("kind", "title", "body", "pane", "id", "question", "options", "default", "default_at")
 EYES, CHECK = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}"
 ASKS, WARNS, BELL = "❓", "⚠️", "🔔"
