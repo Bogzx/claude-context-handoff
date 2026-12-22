@@ -254,6 +254,20 @@ def limit_stop(session):
     return LIMITS[path][1]
 
 
+def limit_over(text, since, account, at):
+    """Whether the window that a limit message names began again on the account since then. An
+    unknown window or reset time counts as not over."""
+    words = re.match(r"You've hit your (\S+) limit", text)
+    name = LIMIT_WINDOW.get(words.group(1)) if words else None
+    entry = (load(ROOT / "usage.json").get("accounts") or {}).get(account) or {}
+    resets = ((entry.get("windows") or {}).get(name) or {}).get("resets_at")
+    if not resets or not since:
+        return False
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import orch_usage
+    return (resets if resets <= at else resets - orch_usage.WINDOWS[name]) > since
+
+
 def holding_limit(st, session, at):
     """limit_stop, while that limit still holds. Only a new turn changes the transcript, so its
     record outlives both ways out: a process started since (a resume, on any account), and the
@@ -263,16 +277,12 @@ def holding_limit(st, session, at):
         return None
     if st.get("event") == "SessionStart" and (st.get("time") or 0) > limit["since"]:
         return None
-    words = re.match(r"You've hit your (\S+) limit", limit["text"])
-    name = LIMIT_WINDOW.get(words.group(1)) if words else None
-    account = (load(ROOT / "usage.json").get("accounts") or {}).get(st.get("account")) or {}
-    resets = ((account.get("windows") or {}).get(name) or {}).get("resets_at")
-    if not resets:
-        return limit
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import orch_usage
-    began = resets if resets <= at else resets - orch_usage.WINDOWS[name]
-    return None if began > limit["since"] else limit
+    return None if limit_over(limit["text"], limit["since"], st.get("account"), at) else limit
+
+
+def epoch(timestamp):
+    """A transcript record's timestamp in epoch seconds."""
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
 
 
 def last_limit(records):
@@ -283,8 +293,8 @@ def last_limit(records):
             if record.get("error") != "rate_limit":
                 return None
             content = (record.get("message") or {}).get("content") or []
-            when = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
-            return {"text": " ".join(b.get("text", "") for b in content), "since": when.timestamp()}
+            return {"text": " ".join(b.get("text", "") for b in content),
+                    "since": epoch(record["timestamp"])}
     return None
 
 
@@ -1299,9 +1309,10 @@ def pane_claudes():
     return out
 
 
-def limit_hit(session):
+def limit_hit(session, account=None):
     """The usage-limit message ("You've hit your weekly limit · resets ...") the session's last
-    turn ended with, else None. Claude Code writes it to the transcript as an API error."""
+    turn ended with, else None. Claude Code writes it to the transcript as an API error. With the
+    account it was hit on, None too once that limit has reset (limit_over)."""
     paths = list(PROJECTS.glob(f"*/{session}.jsonl")) if session else []
     if not paths:
         return None
@@ -1329,7 +1340,8 @@ def limit_hit(session):
             c.get("text", "") for c in content or [] if isinstance(c, dict))
         if e.get("isApiErrorMessage") and (e.get("error") == "rate_limit"
                                            or re.match(r"You've hit your \w+ limit", text)):
-            return text
+            since = epoch(e["timestamp"]) if e.get("timestamp") else None
+            return None if limit_over(text, since, account, now()) else text
         return None
     return None
 
@@ -1573,28 +1585,32 @@ def spill_end(rule):
 
 
 def outdated(pane, sw, rule, ags, claudes):
-    """Whether a pending switch the spill rule queued has lost its reason: its agent is gone, or
-    the rule is no longer active (a "limit" one then holds while its agent is at the limit).
+    """Why a pending switch the spill rule queued is dropped, or None to keep it: its agent is
+    gone, or the rule is no longer active (a "limit" one then holds while its agent is at the
+    limit, which ends when that limit resets).
     Gone takes more than herdr not listing it: herdr lists other agents, and no claude process
     runs in the pane. A pane in a takeover (running, or failed and to be retried) has no agent
     for a while, so its switch is left alone."""
     if (sw.get("reason") not in ("spill", "limit")
             or (ROOT / "takeovers" / f"{slug(pane)}.json").exists()):
-        return False
+        return None
     agent = ags.get(pane)
     if ags and not agent and pane not in claudes:
-        return True
+        return "its agent is gone"
     if rule.get("active"):
-        return False
-    return sw["reason"] == "spill" or bool(
-        agent and not limit_hit((agent.get("agent_session") or {}).get("value")))
+        return None
+    if sw["reason"] == "spill":
+        return "the spill rule is no longer active"
+    if agent and not limit_hit((agent.get("agent_session") or {}).get("value"), rule["from"]):
+        return "it is no longer at its usage limit"
+    return None
 
 
 def spill_pass(ags, claudes, dry_run):
     """Watchdog: the spill rule (`orch account --spill FROM:PCT:TO`). Once account FROM's week
     or 5-hour window is at PCT% or more (fresh capture only; stale data counts as unknown),
     every agent on FROM gets a pending when-idle switch to TO. An agent on FROM whose last turn
-    ended at the usage limit gets one marked "limit", which is resumed at once. The rule ends
+    ended at a usage limit that hasn't reset gets one marked "limit", resumed at once. The rule ends
     when a fresh reading is under PCT%, or when the window that fired it resets. Its switches
     that are outdated() are dropped."""
     path = ROOT / "accounts.json"
@@ -1633,13 +1649,12 @@ def spill_pass(ags, claudes, dry_run):
             tell("spill", f"Account {rule['from']} is under {rule['at']}% again",
                  "new agents on it stay there", None)
     switches = acc.setdefault("switch", {})
-    for pane in [p for p, sw in switches.items() if outdated(p, sw, rule, ags, claudes)]:
-        sw = switches.pop(pane)
-        tell("account", f"Account switch dropped: {pane}",
-             "its agent is gone" if pane not in ags and pane not in claudes
-             else "the spill rule is no longer active" if sw["reason"] == "spill"
-             else "it is no longer at its usage limit", pane, account=sw["account"],
-             when=sw.get("when"), reason=sw["reason"])
+    for pane, sw in list(switches.items()):
+        why = outdated(pane, sw, rule, ags, claudes)
+        if why:
+            switches.pop(pane)
+            tell("account", f"Account switch dropped: {pane}", why, pane, account=sw["account"],
+                 when=sw.get("when"), reason=sw["reason"])
     for pane, agent in sorted(ags.items()):
         on, failed = (claudes.get(pane) or (None, None))[1], (acc.get("failed") or {}).get(pane)
         if failed and on == rule["to"]:
@@ -1648,7 +1663,7 @@ def spill_pass(ags, claudes, dry_run):
             continue
         sw = switches.get(pane)
         limit = (agent.get("agent_status") in ("idle", "done")
-                 and limit_hit((agent.get("agent_session") or {}).get("value")))
+                 and limit_hit((agent.get("agent_session") or {}).get("value"), on))
         if limit and (sw or {}).get("reason") != "limit":
             switches[pane] = {"account": rule["to"], "time": at, "when": "idle",
                               "reason": "limit", "why": f"it hit the usage limit ({limit})"}

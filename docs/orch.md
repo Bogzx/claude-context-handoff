@@ -164,7 +164,9 @@ dropped when its agent is gone: herdr lists other agents but not this one, no cl
 takeover is under way or waiting for a retry there. Switches queued by hand stay.
 The trigger is pushed once (kind `spill`). An agent on account 1 whose last turn ended with Claude Code's limit
 message ("You've hit your weekly limit · resets ...", an API error `rate_limit` in the transcript) is resumed on
-account 2 at the next pass. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
+account 2 at the next pass, unless the window that message names has reset since: then the agent stays, and a switch
+still pending for that limit is dropped if the rule isn't active. When the reset time is unknown, the limit counts as
+still there. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
 `--spill off` turns the rule off and drops the switches it queued. The rule and whether it has fired show in
 `orch account --json` and `orch status --json`.
 
