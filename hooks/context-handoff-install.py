@@ -22,7 +22,8 @@ PROFILES = [Path.home() / ".claude"] + (
     sorted((Path.home() / ".claude-accounts").glob("acc*")) if WINDOWS else [])
 # A 633K window compacts at ~600K (Claude Code keeps ~33K in reserve).
 ENV = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "633000", "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "400000"}
-GROUPS = {"SessionStart": "^(startup|clear|compact)$", "PostToolUse": None, "Stop": None}
+GROUPS = {"SessionStart": "^(startup|resume|clear|compact|fork)$", "PostToolUse": None, "Stop": None}
+OLD_MATCHER = "^(startup|clear|compact)$"  # until 2026-12-22; an install that has it is updated
 
 REMOVE = "--remove" in sys.argv[1:]
 
@@ -45,7 +46,11 @@ for profile in PROFILES:
         env.setdefault(name, value)
     for event, matcher in () if REMOVE else GROUPS.items():
         groups = hooks.setdefault(event, [])
-        if any(h.get("command") == COMMAND for g in groups for h in g.get("hooks", [])):
+        ours = [g for g in groups if any(h.get("command") == COMMAND for h in g.get("hooks", []))]
+        for group in ours:
+            if group.get("matcher") == OLD_MATCHER:
+                group["matcher"] = matcher
+        if ours:
             continue
         group = {"hooks": [{"type": "command", "command": COMMAND, "timeout": 10}]}
         groups.append({"matcher": matcher, **group} if matcher else group)

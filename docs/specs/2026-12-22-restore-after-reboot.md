@@ -1,6 +1,6 @@
 # After a reboot an agent comes back as it was
 
-Status: approved 2026-12-22. Checked against herdr 0.9.5 with `tests/live_restore.py`; the tests are written, the code is not.
+Status: approved and implemented 2026-12-22. Checked against herdr 0.9.5 with `tests/live_restore.py`; not yet seen in a real reboot.
 
 ## Problem
 

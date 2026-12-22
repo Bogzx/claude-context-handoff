@@ -2679,3 +2679,29 @@ def test_a_report_that_fails_is_one_log_line(hook, send, refusals, sent):
     assert "resume command" in line and refusals[0] in line
     send(*refusals * 2)  # the next turn end of the same session
     assert len(respawn_lines(hook)) == 1
+
+
+def test_a_report_that_cannot_start_never_fails_the_turn_end(hook, in_pane, monkeypatch):
+    def refuse(command, **kw):
+        raise OSError("no more processes")
+    monkeypatch.setattr(hook.orch_os, "spawn_detached", refuse)
+    in_pane("Stop", tokens=1000)
+    in_pane("Stop", tokens=1000)
+
+    [line] = respawn_lines(hook)
+    assert "resume command" in line and "no more processes" in line
+    assert json.loads(hook.status_path(PANE).read_text())["session"] == "s1"
+
+
+def test_a_turn_end_without_a_known_process_reports_nothing(hook, in_pane, monkeypatch):
+    def gone(pid):
+        raise OSError("gone")
+    monkeypatch.setattr(hook.orch_os, "argv", gone)
+    in_pane("Stop", tokens=1000)
+    assert hook.reports == [] and respawn_lines(hook) == []
+    assert "relaunch" not in json.loads(hook.status_path(PANE).read_text())
+
+
+def test_outside_herdr_a_resumed_session_does_nothing(hook, run):
+    assert run("SessionStart", source="resume") is None
+    assert hook.reports == [] and not hook.ROOT.exists()

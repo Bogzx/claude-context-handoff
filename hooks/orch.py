@@ -15,7 +15,8 @@ at every turn end (background tasks still running, last message). From those two
   orch watchdog   run every 5 minutes by a systemd user timer (a scheduled task on Windows),
                   outside any Claude session:
                   prompts an idle orchestrator whose workers sit idle, and alerts the owner
-                  when it is gone, blocked or not acting. It also retries failed takeovers.
+                  when it is gone, blocked or not acting. It also retries failed takeovers, and
+                  gives agents that herdr restored after a reboot their names back.
   orch account    which Claude account (claude-acc N) an agent runs on, and switching it: now,
                   when it is next idle (the watchdog does it) or at its next handoff.
   orch usage      account windows from the statusline and tokens per agent (orch_usage.py).
@@ -970,6 +971,94 @@ def claude_of(pid, pane):
         return False
 
 
+def main_claude(pid, pane):
+    """The outermost claude of the pane at or above pid: the agent, not a `claude -p` of its turn."""
+    found, seen = pid, set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        pid = orch_os.parent(pid)
+        if claude_of(pid, pane):
+            found = pid
+    return found
+
+
+def came_back(pane, agent, claudes):
+    """The status record of an agent whose session runs in a new process that hasn't ended a turn
+    yet (herdr restored it, or somebody resumed it), else None."""
+    st, pid = status_of(pane), (claudes.get(pane) or (None, None))[0]
+    session = ((agent or {}).get("agent_session") or {}).get("value")
+    if not session or st.get("session") != session or not pid or not st.get("pid"):
+        return None
+    return None if pid == st["pid"] or claude_of(st["pid"], pane) else st
+
+
+def difference(pane, st, session, pid):
+    """How the agent that came back differs from its record, if herdr started it with its own
+    command, which has no account and no flags; else None."""
+    try:
+        if (orch_os.argv(pid)[1:] != ["--resume", session]
+                or orch_os.environ(pid).get("CLAUDE_CONFIG_DIR")):
+            return None
+    except OSError:
+        return None
+    flags = " ".join(st.get("relaunch") or [])
+    if st.get("account") in (None, "1") and not flags:
+        return None
+    return (f"{pane} had account {st.get('account') or '1'} and {flags[:300] or 'no flags'}, "
+            "now account 1 and no flags")
+
+
+def restored(ags, claudes, dry_run):
+    """Watchdog: after herdr restored its panes, give the agents their names back, and tell the
+    owner once which ones came back without their account and flags. names.json has each pane's
+    session, pid and name as of the last pass, and the process already reported. The entry of a
+    pane without an agent stays: herdr restores agents only once a client is attached."""
+    path = ROOT / "names.json"
+    names, different = load(path), []
+    before = json.dumps(names)
+    for pane, agent in sorted(ags.items()):
+        session = (agent.get("agent_session") or {}).get("value")
+        pid = (claudes.get(pane) or (None, None))[0]
+        if not session or not pid:
+            continue
+        pid = main_claude(pid, pane)
+        old, name = names.get(pane) or {}, agent.get("name")
+        if (old.get("session") == session and old.get("pid") != pid and old.get("name")
+                and not name):
+            name = old["name"]
+            if dry_run:
+                print(f"would name {pane} {name}")
+            else:
+                try:
+                    result = herdr("agent", "rename", pane, name)
+                except (OSError, subprocess.SubprocessError):
+                    continue  # herdr didn't answer: the next pass
+                if result.returncode != 0:
+                    emit("restore", f"Name not restored: {pane}",
+                         f"herdr refused the name {name}: "
+                         f"{first_line(result.stderr or result.stdout or '', 200)}", pane)
+                    name = None
+        names[pane] = {"session": session, "pid": pid, "name": name}
+        if old.get("reported") == pid:
+            names[pane]["reported"] = pid
+            continue
+        st = came_back(pane, agent, {pane: (pid, None)})
+        text = st and difference(pane, st, session, pid)
+        if text:
+            different.append(text)
+            names[pane]["reported"] = pid
+    if dry_run:
+        for text in different:
+            print(f"would report {text}")
+        return
+    if json.dumps(names) != before:
+        save(path, names)
+    if different:
+        emit("restore", f"{len(different)} agent(s) came back differently on {machine_name()}",
+             "herdr restored them without their account and flags; they are left as they are:"
+             + "".join(f"\n- {text}" for text in different), None, push=True)
+
+
 def retry_step(rec, agent, at):
     """What to do about a failed takeover (context-handoff.py keeps it): "go", "wait" or "drop".
     For an old session that was opened again, `rec` gets the process it runs in now."""
@@ -1124,8 +1213,9 @@ def cmd_watchdog(args):
     ags = agents()
     if ags is None:
         return 0  # herdr is down; there is nothing to prompt
-    retried = retry_takeovers(ags, args.dry_run)
     claudes = pane_claudes()
+    restored(ags, claudes, args.dry_run)  # first: a takeover copies the name
+    retried = retry_takeovers(ags, args.dry_run)
     spill_pass(ags, claudes, args.dry_run)
     # One thing at a time in a pane: its retry first.
     others = {p: a for p, a in ags.items() if p not in retried}
@@ -1422,7 +1512,8 @@ def idle_switches(ags, claudes, dry_run):
     starts the fresh agent on the new account. An agent that hit its usage limit, a small
     context, or a handoff still unwritten after HANDOFF_WAIT is resumed on the new account
     instead, for up to SWITCH_BUDGET seconds per pass. A resume that fails is dropped (the
-    failure was pushed). Every choice is logged with its reason."""
+    failure was pushed). Every choice is logged with its reason. An agent that came back after a
+    reboot keeps its switch until it is used: after one, all of them are idle at once."""
     path = ROOT / "accounts.json"
     started, at = time.monotonic(), now()
     for pane, sw in sorted((load(path).get("switch") or {}).items()):
@@ -1432,6 +1523,8 @@ def idle_switches(ags, claudes, dry_run):
         if (claudes.get(pane) or (None, None))[1] == str(sw["account"]):
             if not dry_run:
                 already_there(pane, sw)
+            continue
+        if came_back(pane, agent, claudes):
             continue
         session = (agent.get("agent_session") or {}).get("value")
         st = status_of(pane)

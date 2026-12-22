@@ -98,3 +98,14 @@ def test_uninstalling_leaves_only_your_handoffs(home):
     assert settings(home) == {"env": {}, "hooks": {}}
     calls = (home / "calls").read_text()
     assert "disable --now orch-watchdog.timer" in calls and "mcp remove --scope user orch" in calls
+
+
+def test_a_matcher_of_your_own_stays(home):
+    run(home, "install.sh")
+    changed = settings(home)
+    changed["hooks"]["SessionStart"][0]["matcher"] = "startup"
+    (home / ".claude" / "settings.json").write_text(json.dumps(changed))
+    run(home, "install.sh")
+
+    [group] = settings(home)["hooks"]["SessionStart"]
+    assert group["matcher"] == "startup"

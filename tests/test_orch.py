@@ -2339,6 +2339,48 @@ def test_a_dry_run_restores_and_reports_nothing(world, accounts, boot, capsys):
     assert f"would name {W1} spare" in out and f"would report {W2}" in out
 
 
+def test_a_claude_inside_the_agents_turn_is_not_a_new_process(world, accounts, boot, monkeypatch):
+    """pane_claudes can find the `claude -p` of a turn instead of the agent."""
+    boot.back(W1, "2", name="spare")
+    main = boot.new[W1][0]
+    world.run("watchdog")
+    boot.back(W1, "2", args=["-p", "look"])  # and somebody removed the name meanwhile
+    inner = boot.new[W1][0]
+    monkeypatch.setattr(world.orch.orch_os, "parent", lambda pid: main if pid == inner else 1)
+    world.run("watchdog")
+
+    assert boot.renames() == []
+    assert json.loads((world.root / "names.json").read_text())[W1] == {
+        "session": "s-new", "pid": main, "name": None}
+
+
+def test_a_name_is_tried_again_when_herdr_does_not_answer(world, accounts, boot, monkeypatch):
+    idle_with_status(world, W1, account="2")
+    world.agents[W1]["name"] = "spare"
+    world.run("watchdog")
+    boot.back(W1, "2")
+    answering = world.orch.herdr
+
+    def hangs(*args, **kw):
+        raise subprocess.TimeoutExpired("herdr", 60)
+    monkeypatch.setattr(world.orch, "herdr", hangs)
+    world.run("watchdog")
+    monkeypatch.setattr(world.orch, "herdr", answering)
+    world.run("watchdog")
+
+    assert boot.renames() == [(W1, "spare")]
+
+
+def test_an_agent_that_had_no_account_and_no_flags_came_back_as_it_was(world, accounts, boot):
+    boot(W1, args=HERDRS, relaunch=[])
+    status = world.root / "agents" / "w1-p1.json"
+    status.write_text(json.dumps(dict(json.loads(status.read_text()), account="1")))
+
+    world.run("watchdog")
+
+    assert [e for e in world.events() if e["kind"] == "restore"] == []
+
+
 def test_is_claude(world):
     assert world.orch.is_claude(os.getpid()) is False  # pytest
     assert world.orch.is_claude(None) is False and world.orch.is_claude(2 ** 30) is False

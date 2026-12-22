@@ -86,6 +86,24 @@ each failure alerts and says which try it was and what was in the pane.
 The watchdog's systemd unit has `KillMode=process`, because by default systemd would end the retry with the unit. On
 Windows a pane without an agent is only retried if herdr reports its foreground process group; that is not tested.
 
+### After a reboot
+
+herdr brings each Claude pane back by typing `claude --resume <session>`: without the account, the flags and the effort.
+So at every session start and turn end the hook reports the full command to herdr
+(`herdr pane report-agent-session`, 0.9.2 or later), and herdr types that one instead:
+`env CLAUDE_CONFIG_DIR=<folder> claude --resume <session> <flags>`, or `env -u CLAUDE_CONFIG_DIR claude ...` for
+account 1. The flags are the ones a takeover would use. No model is called until somebody prompts the agent.
+
+The report runs in a detached process, so the turn end doesn't wait for it. herdr refuses it until it has seen `claude`
+in the pane, so it is tried five times, a second apart. If herdr refuses it for good, is too old, or would refuse the
+command (an apostrophe, a control character, over 64 arguments or 8 KiB), `respawn.log` gets one line per session, and
+herdr's own command stays. A `claude -p` that an agent runs, a subagent and a background session report nothing.
+
+The watchdog does the rest (see [After a reboot](orch.md#after-a-reboot)): names, and no wave of handoffs.
+
+A `claude` that ended before herdr saved its session is not restored at all. An agent cut off in the middle of a turn
+comes back idle. On Windows nothing is reported, because there is no `env` command.
+
 ### Claude Code's agents view
 
 The left arrow on an empty prompt moves the conversation to a background session and turns the pane into Claude

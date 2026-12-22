@@ -32,6 +32,9 @@ if its session runs the orch MCP server.
 A takeover starts under the account `orch account <pane> N` queued for the pane, and
 `orch account <pane> N --now` uses the same respawn to resume the session on account N.
 
+Every session start and turn end in herdr also reports the command that resumes the agent as it
+runs now (`--report-resume <job>`, detached), which herdr types when it restores the pane.
+
 Thresholds can be overridden per project in that project's .claude/settings.local.json
 "env" block. Respawns are logged to ~/.claude/handoffs/respawn.log, and failures also go to
 ~/.claude/handoffs/events.jsonl and the owner's notify command (see orch.py).
@@ -46,6 +49,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -211,6 +215,7 @@ TABS_SHOWN = 12  # tabs listed in the takeover prompt
 RC_WAIT = 15  # seconds the new agent has to show its Remote Control bridge
 PROMPT_WAIT = 30  # seconds a takeover prompt waits for the new agent to be ready
 TAKEN_WAIT = 30  # seconds to see a working agent take the takeover prompt
+REPORT_TRIES = 5  # herdr takes a resume command once it sees claude in the pane: one try a second
 TAB = re.compile(r'^\s*\u2022\s*tabId\s+\d+:\s*"(.*)"\s+\("([^"]*)"\)\s*$', re.M)
 
 
@@ -517,7 +522,7 @@ account_dir = orch_os.account_dir
 def write_status(data, event):
     """Record this herdr agent's turn end for orch: the background tasks still running (then it
     is waiting on its own job, not finished), its last message, its account and how to relaunch
-    it. The latest report (written by the orch MCP server) is kept."""
+    it. The latest report (written by the orch MCP server) is kept. Returns what it recorded."""
     tasks = [t for t in data.get("background_tasks") or [] if isinstance(t, dict)]
     status = {"pane": os.environ["HERDR_PANE_ID"], "session": data.get("session_id"),
               "cwd": data.get("cwd"), "event": event, "time": time.time(),
@@ -536,15 +541,7 @@ def write_status(data, event):
                           else last_text(data.get("transcript_path") or ""))[:4000]
     else:
         model = ""  # SessionStart: relaunch with the --model it runs with, not the transcript's
-    pid = claude_pid()
-    if pid:
-        try:
-            argv = orch_os.argv(pid)[1:]
-        except OSError:
-            argv = None
-        if argv is not None:
-            effort = (data.get("effort") or {}).get("level") or os.environ.get("CLAUDE_EFFORT")
-            status.update(pid=pid, relaunch=relaunch_args(argv, model, effort))
+    status.update(running(data, model))
     path = status_path(status["pane"])
     report = load(path).get("report")
     if report:
@@ -553,6 +550,20 @@ def write_status(data, event):
     tmp = path.with_name(f".{path.name}.{os.getpid()}")
     tmp.write_text(json.dumps(status))
     orch_os.replace(tmp, path)
+    return status
+
+
+def running(data, model):
+    """The pid of this session's claude and the flags to relaunch it with; empty when unknown."""
+    pid = claude_pid()
+    try:
+        argv = orch_os.argv(pid)[1:] if pid else None
+    except OSError:
+        argv = None
+    if argv is None:
+        return {}
+    effort = (data.get("effort") or {}).get("level") or os.environ.get("CLAUDE_EFFORT")
+    return {"pid": pid, "relaunch": relaunch_args(argv, model, effort)}
 
 
 def write_context(session, tokens, step):
@@ -675,6 +686,101 @@ def claude_pid():
             return pid
         pid = orch_os.parent(pid)
     return None
+
+
+def nested(pid):
+    """Whether the claude `pid` was started from inside another one's turn in this pane, as an
+    agent's `claude -p` is: a claude above it has the same HERDR_PANE_ID."""
+    seen = {pid}
+    pid = orch_os.parent(pid)
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            if (orch_os.comm(pid) == "claude"
+                    and orch_os.environ(pid).get("HERDR_PANE_ID") == os.environ["HERDR_PANE_ID"]):
+                return True
+        except OSError:
+            pass
+        pid = orch_os.parent(pid)
+    return False
+
+
+def resume_command(session, config, relaunch):
+    """The command that brings this agent back as it runs now, `config` being its
+    CLAUDE_CONFIG_DIR. None on Windows, which has no `env`."""
+    if orch_os.WINDOWS:
+        return None
+    account = (["-u", "CLAUDE_CONFIG_DIR"] if account_of(config) == "1"
+               else [f"CLAUDE_CONFIG_DIR={config}"])
+    return ["env", *account, "claude", "--resume", session, *relaunch]
+
+
+def resume_refused(command):
+    """Why herdr would refuse to save this resume command, or None (the limits of 0.9.5)."""
+    if len(command) > 64:
+        return f"it has {len(command)} arguments, over 64"
+    if sum(len(a.encode(errors="replace")) for a in command) > 8192:
+        return "it is over 8 KiB"
+    if any(c == "'" or unicodedata.category(c) == "Cc" for a in command for c in a):
+        return "an argument has an apostrophe or a control character"
+    return None
+
+
+def resume_not_saved(pane, session, why):
+    """One line in respawn.log per session, however many turn ends it has."""
+    what = f"resume command of session {session} not saved in herdr"
+    if what not in read(ROOT / "respawn.log"):
+        respawn_log(pane, f"{what}: {why}")
+
+
+def start_report(data, status, seq):
+    """Report how to resume this agent to herdr, in a detached process. Never raises: the agent's
+    turn end doesn't depend on it."""
+    pane, session = os.environ["HERDR_PANE_ID"], data.get("session_id")
+    try:
+        if background() or not session or not status.get("pid") or nested(status["pid"]):
+            return
+        command = resume_command(session, os.environ.get("CLAUDE_CONFIG_DIR"), status["relaunch"])
+        if not command:
+            return
+        why = resume_refused(command)
+        if why:
+            resume_not_saved(pane, session, why)
+            return
+        job = {"pane": pane, "session": session, "seq": seq, "command": command}
+        orch_os.spawn_detached(
+            [sys.executable, os.path.abspath(__file__), "--report-resume", json.dumps(job)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:  # noqa: BLE001
+        try:
+            resume_not_saved(pane, session, repr(e))
+        except OSError:
+            pass
+
+
+def report_resume(job):
+    """Detached: have herdr save the command it restores the pane with. herdr refuses it until it
+    has seen claude in the pane, so that is tried again, always with the first `seq`: herdr ignores
+    a report that isn't newer than its last one."""
+    herdr_bin = shutil.which("herdr") or str(Path.home() / ".local" / "bin" / "herdr")
+    # `timeout` and not run(timeout=): this only ever runs on Linux
+    call = ["timeout", "20", herdr_bin, "pane", "report-agent-session", job["pane"], "--source",
+            "context-handoff", "--agent", "claude", "--seq", str(job["seq"]), "--", *job["command"]]
+    for attempt in range(REPORT_TRIES):
+        if attempt:
+            time.sleep(1)
+        try:
+            out = subprocess.run(call, capture_output=True, encoding="utf-8", errors="replace",
+                                 check=False)
+        except OSError as e:
+            why = repr(e)
+            break
+        if out.returncode == 0:
+            return
+        why = " ".join((out.stderr + out.stdout).split())[:300] or f"exit code {out.returncode}"
+        if "resume_not_accepted" not in why:
+            break
+    resume_not_saved(job["pane"], job["session"], why)
 
 
 def relaunch_args(argv, model, effort):
@@ -1853,12 +1959,20 @@ def main():
         return 0 if respawn(json.loads(sys.argv[2])) else 1
     if sys.argv[1:2] == ["--request-handoff"]:
         return request_handoff(json.loads(sys.argv[2]))
+    if sys.argv[1:2] == ["--report-resume"]:
+        return report_resume(json.loads(sys.argv[2]))
+    seq = time.time_ns()
     data = json.load(sys.stdin)
     if data.get("agent_id"):  # subagents have their own context; this tracks the main one
         return
     event = data.get("hook_event_name")
+    if event == "SessionStart" and data.get("source") in ("resume", "fork"):
+        if IN_HERDR:  # the conversation goes on: only how to resume it is news
+            start_report(data, running(data, ""), seq)
+        return
+    status = None
     if IN_HERDR and event in ("Stop", "SessionStart"):
-        write_status(data, event)
+        status = write_status(data, event)
     project = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
     base = ROOT / orch_os.project_slug(project)
     state_path = ROOT / "state" / f"{data.get('session_id') or 'unknown'}.json"
@@ -1869,7 +1983,9 @@ def main():
         if out is None and event == "Stop" and IN_HERDR:
             out = switch_due(data, state_path, base) or report_due(data, state_path)
     if out:
-        print(json.dumps(out))
+        print(json.dumps(out), flush=True)
+    if status:
+        start_report(data, status, seq)
 
 
 if __name__ == "__main__":
