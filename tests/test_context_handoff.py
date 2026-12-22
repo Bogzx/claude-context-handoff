@@ -44,6 +44,13 @@ if args[:2] == ["agent", "get"]:
     print(json.dumps({"result": {"agent": agent() or {}}}))
 elif args[:2] == ["agent", "list"]:
     print(json.dumps({"result": {"agents": [a for a in [agent()] if a]}}))
+elif args[:2] == ["pane", "report-agent-session"]:  # refused with cfg "refusals", one after another
+    st["reports"] = st.get("reports", 0) + 1
+    refusals = cfg.get("refusals", [])
+    if st["reports"] <= len(refusals):
+        print(json.dumps({"error": {"code": refusals[st["reports"] - 1], "message": "no"}}),
+              file=sys.stderr)
+        rc = 1
 elif args[:2] == ["agent", "rename"]:  # the new agent got its name: what happens after that
     st.update(cfg.get("after_rename") or {})
 elif st.get("dialog") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
@@ -124,6 +131,10 @@ def hook(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "ROOT", tmp_path / "handoffs")
     monkeypatch.setattr(module, "IN_HERDR", False)
+    module.reports = []  # resume commands reported to herdr: caught here, no process starts
+    spawn = module.orch_os.spawn_detached
+    monkeypatch.setattr(module.orch_os, "spawn_detached", lambda command, **kw: (
+        module.reports.append(command) if "--report-resume" in command else spawn(command, **kw)))
     return module
 
 
@@ -1032,7 +1043,7 @@ def test_context_tokens_are_recorded_at_session_start_and_during_the_turn(hook, 
     monkeypatch.setattr(hook, "claude_pid", lambda: None)
     live = hook.ROOT / "agents" / "context" / "w1-p1.json"
 
-    run("SessionStart", tokens=120_000, source="resume")  # a resumed session: its last call
+    run("SessionStart", tokens=120_000, source="startup")
     assert json.loads(hook.status_path(PANE).read_text())["context_tokens"] == 120_000
     assert json.loads(live.read_text())["context_tokens"] == 120_000
     run("PostToolUse", tokens=124_000)  # less than CONTEXT_STEP: not rewritten
@@ -2500,3 +2511,198 @@ def test_account_switch_now_keeps_remote_control_and_chrome(hook, switch, herdr_
                        "--chrome")
     assert "carried Remote Control 'lead', Chrome with 0 tab(s)" in (
         hook.ROOT / "respawn.log").read_text()
+
+
+# --- the resume command herdr restores a pane with ----------------------------------------------
+
+FLAGS = ["--dangerously-skip-permissions", "--model", "claude-opus-5-5", "--effort", "high"]
+
+
+@pytest.mark.parametrize("config, prefix", [
+    ("/home/u/.claude-2", ["env", "CLAUDE_CONFIG_DIR=/home/u/.claude-2"]),
+    (None, ["env", "-u", "CLAUDE_CONFIG_DIR"]),
+    ("~/.claude", ["env", "-u", "CLAUDE_CONFIG_DIR"])], ids=["account 2", "account 1", "its folder"])
+@pytest.mark.parametrize("flags", [FLAGS, FLAGS[1:]], ids=["skip-permissions", "asks"])
+def test_the_resume_command_has_the_account_and_flags(hook, config, prefix, flags):
+    assert hook.resume_command("s9", config, flags) == [*prefix, "claude", "--resume", "s9", *flags]
+
+
+def test_windows_has_no_resume_command(hook, monkeypatch):
+    monkeypatch.setattr(hook.orch_os, "WINDOWS", True)
+    assert hook.resume_command("s9", None, FLAGS) is None
+
+
+@pytest.mark.parametrize("command, refused", [
+    (["env", "x"], False), (["env"] * 64, False), (["env"] * 65, True),
+    (["env", "x" * 8189], False), (["env", "x" * 8190], True), (["env", "\u0103" * 4095], True),
+    (["env", "it's"], True), (["env", "a\nb"], True)],
+    ids=["plain", "64", "65", "8 KiB", "over 8 KiB", "bytes, not characters", "apostrophe", "newline"])
+def test_what_herdr_refuses_is_known(hook, command, refused):
+    assert bool(hook.resume_refused(command)) is refused
+
+
+@pytest.fixture
+def in_pane(hook, run, monkeypatch):
+    """An agent on account 2 in a herdr pane; call it with a hook event."""
+    monkeypatch.setattr(hook, "IN_HERDR", True)
+    monkeypatch.setenv("HERDR_PANE_ID", PANE)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", ON_2)
+    monkeypatch.setattr(hook, "claude_pid", os.getpid)
+    monkeypatch.setattr(hook.orch_os, "argv", lambda pid: [
+        "claude", "--dangerously-skip-permissions", "--model", "old", "--resume", "s0", "fix it"])
+    monkeypatch.setattr(hook.orch_os, "parent", lambda pid: 0)  # not the claude that runs pytest
+    return run
+
+
+def reported(hook):
+    """The jobs of the reports started so far."""
+    return [json.loads(c[c.index("--report-resume") + 1]) for c in hook.reports]
+
+
+def test_a_turn_end_reports_the_resume_command(hook, in_pane, herdr_stub, monkeypatch):
+    calls, _ = herdr_stub
+    in_pane("PostToolUse", tokens=1000)
+    assert hook.reports == []
+
+    before = time.time_ns()
+    in_pane("Stop", tokens=1000, effort={"level": "high"})
+
+    [job] = reported(hook)
+    assert before <= job["seq"] <= time.time_ns()
+    assert calls() == []  # the hook itself calls nothing: the detached process does
+    monkeypatch.setattr(sys, "argv", hook.reports[0][1:])
+    assert not hook.main()
+    assert calls() == [["pane", "report-agent-session", PANE, "--source", "context-handoff",
+                        "--agent", "claude", "--seq", str(job["seq"]), "--", "env",
+                        f"CLAUDE_CONFIG_DIR={ON_2}", "claude", "--resume", "s1", *FLAGS]]
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork"])
+def test_every_session_start_reports_the_new_session(hook, in_pane, source):
+    in_pane("SessionStart", session="s2", source=source)
+
+    [job] = reported(hook)
+    assert job["pane"] == PANE and job["session"] == "s2"
+    assert job["command"][2:] == ["claude", "--resume", "s2", "--dangerously-skip-permissions",
+                                  "--model", "old"]  # no turn yet: the model it was started with
+
+
+@pytest.mark.parametrize("source", ["resume", "fork"])
+def test_a_resumed_session_only_reports(hook, in_pane, source):
+    in_pane("Stop", tokens=1000)
+    state = hook.ROOT / "state" / "s1.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"dir": "/lineage", "soft": 1.0}))
+    hook.reports.clear()
+
+    def files():
+        return {p: p.read_bytes() for p in hook.ROOT.rglob("*") if p.is_file()}
+    before = files()
+
+    assert in_pane("SessionStart", source=source) is None
+
+    assert files() == before and len(hook.reports) == 1
+
+
+def test_a_claude_inside_another_ones_turn_reports_nothing(hook, in_pane, monkeypatch):
+    """`claude -p` run by an agent's Bash tool has the pane's id too."""
+    parents = {12: 11, 11: 10, 10: 1}
+    outer = {"HERDR_PANE_ID": PANE}
+    monkeypatch.setattr(hook, "claude_pid", lambda: 12)
+    monkeypatch.setattr(hook.orch_os, "parent", lambda pid: parents.get(pid, 0))
+    monkeypatch.setattr(hook.orch_os, "comm", lambda pid: {12: "claude", 11: "bash",
+                                                          10: "claude"}.get(pid))
+    monkeypatch.setattr(hook.orch_os, "environ", lambda pid: outer)
+    in_pane("Stop", tokens=1000)
+    assert hook.reports == []
+
+    outer["HERDR_PANE_ID"] = "w9:p9"  # an agent that started this pane's herdr, say
+    in_pane("Stop", tokens=1000)
+    assert len(hook.reports) == 1
+
+
+def test_a_background_session_and_a_subagent_report_nothing(hook, in_pane, monkeypatch):
+    in_pane("Stop", tokens=1000, agent_id="sub")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_KIND", "bg")
+    in_pane("Stop", tokens=1000)
+    assert hook.reports == []
+
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_KIND")
+    in_pane("Stop", tokens=1000)
+    assert len(hook.reports) == 1
+
+
+def respawn_lines(hook):
+    path = hook.ROOT / "respawn.log"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def test_a_command_herdr_would_refuse_is_not_sent(hook, in_pane, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/home/o'brien/.claude-2")
+    in_pane("Stop", tokens=1000)
+    in_pane("Stop", tokens=1000)
+
+    assert hook.reports == []
+    [line] = respawn_lines(hook)
+    assert PANE in line and "resume command" in line
+
+
+@pytest.fixture
+def send(hook, herdr_stub, monkeypatch):
+    """Send one report against a herdr that refuses with these codes, one after another."""
+    calls, configure = herdr_stub
+    waits = []
+    monkeypatch.setattr(hook.time, "sleep", waits.append)
+
+    def go(*refusals):
+        configure(refusals=list(refusals))
+        hook.report_resume({"pane": PANE, "session": "s1", "seq": 7,
+                            "command": hook.resume_command("s1", ON_2, FLAGS)})
+        return calls(), waits
+    return go
+
+
+def test_a_report_that_comes_too_early_is_tried_again_with_its_first_seq(hook, send):
+    calls, waits = send("resume_not_accepted", "resume_not_accepted")
+
+    assert len(calls) == 3 and waits == [1, 1]
+    assert calls[0] == calls[1] == calls[2] and calls[0][calls[0].index("--seq") + 1] == "7"
+    assert respawn_lines(hook) == []
+
+
+@pytest.mark.parametrize("refusals, sent", [
+    (["resume_not_accepted"] * 9, 5), (["pane_not_found"] * 9, 1)], ids=["too early", "for good"])
+def test_a_report_that_fails_is_one_log_line(hook, send, refusals, sent):
+    calls, _ = send(*refusals)
+
+    assert len(calls) == sent
+    [line] = respawn_lines(hook)
+    assert "resume command" in line and refusals[0] in line
+    send(*refusals * 2)  # the next turn end of the same session
+    assert len(respawn_lines(hook)) == 1
+
+
+def test_a_report_that_cannot_start_never_fails_the_turn_end(hook, in_pane, monkeypatch):
+    def refuse(command, **kw):
+        raise OSError("no more processes")
+    monkeypatch.setattr(hook.orch_os, "spawn_detached", refuse)
+    in_pane("Stop", tokens=1000)
+    in_pane("Stop", tokens=1000)
+
+    [line] = respawn_lines(hook)
+    assert "resume command" in line and "no more processes" in line
+    assert json.loads(hook.status_path(PANE).read_text())["session"] == "s1"
+
+
+def test_a_turn_end_without_a_known_process_reports_nothing(hook, in_pane, monkeypatch):
+    def gone(pid):
+        raise OSError("gone")
+    monkeypatch.setattr(hook.orch_os, "argv", gone)
+    in_pane("Stop", tokens=1000)
+    assert hook.reports == [] and respawn_lines(hook) == []
+    assert "relaunch" not in json.loads(hook.status_path(PANE).read_text())
+
+
+def test_outside_herdr_a_resumed_session_does_nothing(hook, run):
+    assert run("SessionStart", source="resume") is None
+    assert hook.reports == [] and not hook.ROOT.exists()

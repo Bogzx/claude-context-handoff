@@ -93,6 +93,7 @@ plus the fields of its kind:
 | `account-failed`, `respawn-failed` | a switch or takeover failed | the agent | | yes |
 | `respawn` | a takeover started its fresh agent | the agent | | |
 | `respawn-dialog` | a takeover's new agent waits at a dialog | the agent | | yes |
+| `restore` | after a reboot, agents came back without their account and flags (one event for all of a pass), or herdr refused to give an agent its name back | null; the agent for a name | | for the first |
 | `spill` | the spill rule is set, turned off, fires or clears | null | when it fires: `window`, `used`, `since` | when it fires |
 | `test` | `orch notify` | the agent whose pane it runs in, or null | | yes |
 
@@ -179,11 +180,27 @@ otherwise. An agent started on account 1 while the rule is active is moved by th
 The rule's progress shows as `spill` in `orch status --json` (when it fired, `moved` of
 `total`). Each agent also gets a `spill` entry:
 - `moved_idle` or `moved_limit`, with how (handoff, resume or by hand) and when;
-- `waiting`, with what on: working, own job running, writing its handoff, or the next watchdog pass;
+- `waiting`, with what on: working, own job running, writing its handoff, or the next watchdog pass (an agent that came
+  back after a reboot shows that too, until it is used);
 - `cant_move`, with the error. A resume that failed is not retried until the rule fires again.
 
 An agent found running on the target anyway, because its pane was restarted there or its dialog was answered, counts
 as moved by hand.
+
+#### After a reboot
+
+herdr restores each agent with the command the hook reported, so it is back on its account with its flags (see
+[After a reboot](handoffs.md#after-a-reboot)). The watchdog does three things at its next pass:
+
+- **Names.** `names.json` has the name of each pane's agent as of the last pass. An agent whose session runs in the same pane in
+  a new process, without a name, gets it back. A name that somebody removed or changed while the agent ran is not put
+  back. If herdr refuses the name, because another agent has it, that is logged once.
+- **Switches wait.** An agent that came back and hasn't ended a turn since is not asked for a handoff and not resumed on
+  another account, whether the spill rule or `--when-idle` queued the switch. The switch goes ahead once the agent has been used.
+  Otherwise every restored agent is idle at once and the rule asks all of them, which happened twice in December 2026.
+  This also holds for a session that somebody resumed by hand.
+- **One alert** (kind `restore`) lists the agents that came back with herdr's own command, `claude --resume <session>`, though
+  they had another account or flags before. They are left as they are.
 
 ### Usage
 

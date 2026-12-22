@@ -23,8 +23,9 @@ same script. It is idempotent and backs up the settings to `settings.json.bak-<t
 whenever it changes them. It adds:
 
 - `env`: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=633000`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=400000`, unless you have set them
-- `hooks`: `python3 ~/.claude/hooks/context-handoff.py` on SessionStart (matcher `^(startup|clear|compact)$`),
-  PostToolUse and Stop. Existing hooks are left alone.
+- `hooks`: `python3 ~/.claude/hooks/context-handoff.py` on SessionStart (matcher
+  `^(startup|resume|clear|compact|fork)$`), PostToolUse and Stop. Existing hooks are left alone; the older matcher of this
+  hook, without `resume` and `fork`, is updated.
 
 Running sessions pick up the settings at their next start.
 
@@ -100,12 +101,14 @@ All under `~/.claude/handoffs/`:
 - `state/<session-id>.json`: per-session lineage and stage timestamps (`dir`, `soft`, `urgent`, `stop_*`,
   `respawned`). Files older than 7 days are deleted.
 - `takeovers/<pane>.json`: a takeover while it runs, and after it failed, when the watchdog retries it.
-- `respawn.log`: takeovers, postponements and failures.
+- `respawn.log`: takeovers, postponements and failures, and resume commands that herdr didn't save.
 - `agents/<pane>.json`: each herdr agent's latest turn end (session, background tasks, last message, account, pid,
   relaunch flags) and its latest `report`.
 - `runs/<orchestrator pane>.json`: an `orch` run (end time, goal, workers, parked workers, questions with their ids,
   options and answers), and `runs/<pane>.seen.json`, the events its waits already reported.
 - `accounts.json`: pending account switches, the default account, the spill rule and the account names.
+- `names.json`: each pane's session, pid and agent name as of the last watchdog pass, to give the name back after a reboot,
+  and the process already reported as restored differently.
 - `usage.json` (latest limits per account, and each session's account), `usage-history.jsonl`, `usage-cache.json`.
 - `events.jsonl`: takeovers, failures, nudges, alerts and run changes. `watchdog.json`: the watchdog's memory.
 - `archive/` and `<project-path>--<pane>.md`: the flat layout used before 2026-10-26. The hook no longer reads them.
