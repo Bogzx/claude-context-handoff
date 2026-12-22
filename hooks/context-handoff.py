@@ -181,6 +181,9 @@ NEXT_PROMPT = (
     "rules are at its top). Continue only work the user already asked for; if the work is "
     "complete or the next step needs the user's decision, summarize where things stand and "
     "wait.{extra}")
+SPOKEN_FIRST = (  # to a new agent that someone else prompted before the takeover did
+    " Another message reached you before this one. Both hold: read the handoff first, then do "
+    "what that message asks, then go on with the handoff's next steps.")
 AGENTS = "agents"  # ROOT/agents/<pane>.json: each herdr agent's latest turn end, read by orch
 CONTEXT_STEP = 5_000  # agents/context/<pane>.json is rewritten mid-turn after this much change
 REPORT_TOOL = "mcp__orch__report"  # the orch MCP server's report tool (hooks/orch_mcp.py)
@@ -207,6 +210,7 @@ SUBAGENT_FILES = 20  # the newest subagent transcripts read for Chrome
 TABS_SHOWN = 12  # tabs listed in the takeover prompt
 RC_WAIT = 15  # seconds the new agent has to show its Remote Control bridge
 PROMPT_WAIT = 30  # seconds a takeover prompt waits for the new agent to be ready
+TAKEN_WAIT = 30  # seconds to see a working agent take the takeover prompt
 TAB = re.compile(r'^\s*\u2022\s*tabId\s+\d+:\s*"(.*)"\s+\("([^"]*)"\)\s*$', re.M)
 
 
@@ -712,6 +716,14 @@ def dialog_shown(screen):
     return "esc to cancel" in tail or "esc to close" in tail
 
 
+def rc_panel_shown(screen):
+    """Whether the dialog on screen is the Remote Control panel, and not one of the agent's turn:
+    Esc closes this one only."""
+    words = screen.lower().split()
+    return ("esc to close" in " ".join(words[-8:])
+            and "disconnect this session" in " ".join(words[-60:]))
+
+
 def keep(name):
     """Whether the HANDOFF_KEEP_* setting `name` is on (the default)."""
     return os.environ.get(name, "").strip().lower() not in ("0", "false", "no", "off")
@@ -1120,15 +1132,40 @@ def respawn(job):
         except OSError:
             return False
 
-    def ours(agent):
-        """Whether the agent in the pane is the one a failed attempt started, not prompted yet. An
-        older session of the lineage, opened again, has "respawned" in its state."""
+    def new_session(agent):
+        """Whether the agent in the pane runs this takeover's new session. An older session of
+        the lineage, opened again, has "respawned" in its state."""
         session = (agent.get("agent_session") or {}).get("value")
-        turn = load(status_path(pane))
-        worked = turn.get("session") == session and turn.get("event") == "Stop"
         state = load(ROOT / "state" / f"{session}.json")
-        return (session != job.get("session") and not worked
-                and state.get("dir") == job["dir"] and "respawned" not in state)
+        return (session != job.get("session") and state.get("dir") == job["dir"]
+                and "respawned" not in state)
+
+    def ours(agent):
+        """Whether the agent in the pane is the one a failed attempt started, not prompted yet."""
+        turn = load(status_path(pane))
+        worked = (turn.get("session") == (agent.get("agent_session") or {}).get("value")
+                  and turn.get("event") == "Stop")
+        return new_session(agent) and not worked
+
+    def at_work():
+        """Whether the new agent works already: someone's message reached it before the takeover
+        prompt, which Claude Code then queues behind that turn. Waiting for it to be idle lost
+        four handoffs on 2026-12-19."""
+        agent = {} if resume else pane_agent() or {}
+        return (agent.get("agent_status") == "working" and new_session(agent)
+                and not at_dialog())
+
+    def seen_by(session, mark):
+        """prompt_seen in the new session's transcript, given TAKEN_WAIT to be taken."""
+        config = job.get("env", {}).get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+        seen = None
+        for _ in range(TAKEN_WAIT):
+            found = [prompt_seen(t, mark) for t in Path(config).glob(f"projects/*/{session}.jsonl")]
+            if "taken" in found:
+                return "taken"
+            seen = "queued" if "queued" in found else seen
+            time.sleep(1)
+        return seen
 
     def leave_alone(agent):
         """A retry that finds another agent in the pane: nothing is left to do there."""
@@ -1172,11 +1209,17 @@ def respawn(job):
                 time.sleep(1)
             return False
 
+        def esc():
+            """Close the panel the command opened. Any other dialog belongs to a turn."""
+            out = herdr("agent", "read", pane, "--source", "visible", "--lines", "40", "--format",
+                        "text", timeout=20)
+            if out.returncode == 0 and rc_panel_shown(out.stdout or "") and not in_agents_view():
+                herdr("agent", "send-keys", pane, "escape")
+
         def close_panel():
             """The panel can show late (its first choice disconnects): the takeover prompt's
             Enter must not land on it."""
-            if at_dialog():
-                herdr("agent", "send-keys", pane, "escape")
+            esc()
             for _ in range(10):
                 if ready():
                     break
@@ -1184,21 +1227,26 @@ def respawn(job):
 
         if wait():
             return ""
-        herdr("agent", "prompt", pane, "/remote-control")
-        time.sleep(2)
-        if at_dialog():
-            herdr("agent", "send-keys", pane, "escape")
-        if wait():
-            close_panel()
-            say(f"Remote Control turned on with /remote-control (not named {rc_name!r})")
-            return ""
-        text = (f"the new agent has no Remote Control after --remote-control {rc_name} and "
-                "/remote-control; turn it on in the pane")
+        tried = f"--remote-control {rc_name}"
+        # Behind a turn the command would wait, and open its panel with nobody here to close it.
+        # A turn that came first can also have stopped at a dialog by now.
+        sent = ready()
+        if sent:
+            tried += " and /remote-control"
+            herdr("agent", "prompt", pane, "/remote-control")
+            time.sleep(2)
+            esc()
+            if wait():
+                close_panel()
+                say(f"Remote Control turned on with /remote-control (not named {rc_name!r})")
+                return ""
+        text = f"the new agent has no Remote Control after {tried}; turn it on in the pane"
         say(text)
         herdr("notification", "show", "Takeover without Remote Control", "--body",
               f"{pane}: {text}")
         emit("respawn-rc", "Takeover without Remote Control", f"{pane}: {text}", pane, push=True)
-        close_panel()  # the takeover prompt goes to the input box, not a dialog
+        if sent:
+            close_panel()  # the takeover prompt goes to the input box, not a dialog
         return "; Remote Control did not come on"
 
     def leave():
@@ -1326,13 +1374,16 @@ def respawn(job):
             command = orch_os.pane_line(pane, env, argv)
         if not there:  # a retry can find its new agent up, only without its prompt
             herdr("pane", "run", pane, command)
-        blocked, waiting = 0, False
+        blocked, waiting, spoken_first = 0, False, False
         deadline = time.time() + 90
         while True:
             while time.time() < deadline:
                 agent = pane_agent()
                 state = (agent or {}).get("agent_status")
                 if state in ("idle", "done") and not at_dialog():
+                    break
+                if at_work():
+                    spoken_first = True
                     break
                 blocked = blocked + 1 if state in ("blocked", "idle", "done") else 0
                 dialog = ("the new agent is at a dialog in the pane (on another account: folder "
@@ -1353,6 +1404,9 @@ def respawn(job):
                             + (f"; handoff at {saved}" if saved else ""))
             time.sleep(2)  # let the input box settle, or a late dialog show, before prompting
             if ready():
+                break
+            if at_work():
+                spoken_first = True
                 break
         if job.get("retry"):  # asked now: at a dialog its hook hasn't run
             for _ in range(10):  # someone can have started another one meanwhile
@@ -1375,24 +1429,45 @@ def respawn(job):
         except Exception as e:  # noqa: BLE001 the takeover matters more than Remote Control
             rc_failed = f"; Remote Control check failed: {e!r}"
         goal = active_goal(job.get("transcript") or "")
-        prompt = NEXT_PROMPT.format(reading=log_reading(lineage), path=saved,
-                                    log=lineage / "decisions.md",
-                                    extra=takeover_notes(pane, goal, carry.get("chrome")))
+        reading, notes = log_reading(lineage), takeover_notes(pane, goal, carry.get("chrome"))
         # A dialog left on screen (Remote Control's panel, say, that Esc didn't close) would
         # take the prompt's Enter as its answer: the first choice of that panel disconnects.
+        busy = False  # whether the prompt goes in behind a turn that runs
         for _ in range(PROMPT_WAIT):
             if ready():
+                break
+            busy = at_work()
+            if busy:
+                spoken_first = True
                 break
             time.sleep(1)
         else:
             if status() == "blocked" or at_dialog():  # blocked: a dialog with a footer unknown here
                 return fail("the new agent is at a dialog that stays open, so the takeover "
                             f"prompt was not sent; handoff at {saved}")
+            if status() == "working":
+                return fail("the agent at work in the pane is not this takeover's, so the "
+                            f"takeover prompt was not sent; handoff at {saved}")
+        prompt = NEXT_PROMPT.format(reading=reading, path=saved, log=lineage / "decisions.md",
+                                    extra=notes + (SPOKEN_FIRST if spoken_first else ""))
         # A submitted prompt doesn't prove the agent started (2026-11-02: the takeover sat
         # unstarted for 9 hours). Check, press Enter if the text is still in the input box,
         # then send it once more before giving up loudly.
         herdr("agent", "prompt", pane, prompt)
-        if not started():
+        queued = ""
+        if busy:  # it worked before the prompt, so started() would prove nothing
+            session = ((pane_agent() or {}).get("agent_session") or {}).get("value")
+            seen = seen_by(session, str(saved))
+            if not seen and (at_work() or ready()):  # the text can still be in the input box
+                herdr("agent", "send-keys", pane, "enter")
+                seen = seen_by(session, str(saved))
+            if not seen:
+                return fail("the new agent was already at work, and its transcript shows no sign "
+                            f"of the takeover prompt (sent once); handoff at {saved}")
+            queued = ("; it was at work on another message, and took the prompt"
+                      if seen == "taken" else
+                      "; it was at work on another message, so the prompt is queued behind that")
+        elif not started():
             if at_dialog():  # Enter would answer it
                 return fail("the new agent is at a dialog instead of starting on the takeover "
                             f"prompt; handoff at {saved}")
@@ -1405,11 +1480,16 @@ def respawn(job):
                 if not started():
                     return fail("the new agent did not start on the takeover prompt (sent "
                                 f"twice); handoff at {saved}")
-        if goal:  # queued while the agent works; Claude Code runs it as the /goal command
+        goal_set = ""
+        if goal and busy and (status() == "blocked" or at_dialog()):  # Enter would answer it
+            goal_set = "; /goal not set again: the agent is at a dialog"
+        elif goal:  # queued while the agent works; Claude Code runs it as the /goal command
             herdr("agent", "prompt", pane, "/goal " + goal)
+            goal_set = "; /goal set again"
         say(f"respawned {name or '(unnamed)'}: {command}; handoff {saved}"
-            + ("; /goal set again" if goal else "") + carried(carry) + rc_failed)
-        emit("respawn", "Handoff takeover", f"{pane}: {name or 'unnamed agent'} took over", pane)
+            + queued + goal_set + carried(carry) + rc_failed)
+        emit("respawn", "Handoff takeover",
+             f"{pane}: {name or 'unnamed agent'} took over{queued}", pane)
         takeover_path(pane).unlink(missing_ok=True)
         if account:  # the switch queued by orch account is done
             path = ROOT / "accounts.json"
@@ -1566,6 +1646,31 @@ def is_prompt(entry):
         return bool(content.strip())
     return isinstance(content, list) and bool(content) and not any(
         isinstance(c, dict) and c.get("type") == "tool_result" for c in content)
+
+
+def prompt_seen(transcript, mark):
+    """What the transcript shows of a prompt that contains `mark`: "taken" once the agent has it
+    (as a turn's prompt, or handed over in the middle of one), "queued" while it only waits
+    behind the turn that runs, None without a trace."""
+    seen = None
+    try:
+        for line in backwards(transcript, SUBAGENT_LIMIT):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            attachment = entry.get("attachment") or {}
+            if attachment.get("type") == "queued_command":
+                if mark in str(attachment.get("prompt")):
+                    return "taken"
+            elif is_prompt(entry):
+                if mark in str(entry["message"]["content"]):
+                    return "taken"
+            elif entry.get("operation") == "enqueue" and mark in str(entry.get("content")):
+                seen = "queued"
+    except OSError:
+        pass
+    return seen
 
 
 def current_turn(transcript):
