@@ -75,6 +75,7 @@ elif args[:2] == ["agent", "prompt"] and args[3].split(" ")[0] == "/remote-contr
         st["new"] = "blocked"
     if cfg.get("rc_panel"):  # it was on all along: the command opens its panel
         st["panel"] = True
+    st.update(cfg.get("after_rc") or {})  # what happens while Remote Control is checked
     if "panel_after" in cfg:  # the panel shows after this many screen reads
         st["panel_in"] = cfg["panel_after"]
 elif args[:2] == ["agent", "prompt"]:
@@ -2494,6 +2495,18 @@ def test_a_message_answered_before_the_prompt_is_due_still_came_first(busy):
 
     [prompt] = prompts(busy.calls)
     assert "Another message reached you" in prompt
+
+
+@pytest.mark.parametrize("cfg, carry", [
+    ({"after_rename": {"new": "working"}}, {}), ({"after_rc": {"new": "working"}}, {"rc": "lead"})],
+    ids=["during the rename", "during the Remote Control check"])
+def test_a_message_that_comes_in_after_the_settle_counts_too(busy, cfg, carry):
+    busy.job["carry"] = carry
+
+    assert busy(new="idle", records="queued", **cfg) is True
+
+    prompt = prompts(busy.calls)[-1]
+    assert "Context handoff" in prompt and "Another message reached you" in prompt
 
 
 PERMISSION = "Do you want to proceed?\n 1. Yes\nEsc to cancel · Tab to amend"
