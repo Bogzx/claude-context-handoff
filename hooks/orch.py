@@ -1399,10 +1399,32 @@ def pane_claudes():
     return out
 
 
-def limit_hit(session, account=None):
+def started_at(pid):
+    """When a process started, in epoch seconds; None when unknown (Windows, or it is gone)."""
+    try:
+        ticks = int((PROC / str(pid) / "stat").read_text().rpartition(")")[2].split()[19])
+        boot = re.search(r"^btime (\d+)", (PROC / "stat").read_text(), re.M)
+        return int(boot.group(1)) + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def resumed_elsewhere(pane, session, pid, account, since):
+    """Whether the pane's claude (pid, on account) started after a limit message and the limit was
+    another account's. The status names that one: a resume writes none. One started again on the
+    same account, as after a reboot, is still at its limit."""
+    started = started_at(pid)
+    if not since or started is None or started <= since:
+        return False
+    st = status_of(pane)
+    return st.get("session") != session or st.get("account") != account
+
+
+def limit_hit(session, account=None, pane=None, pid=None):
     """The usage-limit message ("You've hit your weekly limit · resets ...") the session's last
     turn ended with, else None. Claude Code writes it to the transcript as an API error. With the
-    account it was hit on, None too once that limit has reset (limit_over)."""
+    account it was hit on, None too once that limit has reset (limit_over). With the pane and its
+    claude's pid, None too if it was resumed on this account after another one's limit."""
     paths = list(PROJECTS.glob(f"*/{session}.jsonl")) if session else []
     if not paths:
         return None
@@ -1431,7 +1453,9 @@ def limit_hit(session, account=None):
         if e.get("isApiErrorMessage") and (e.get("error") == "rate_limit"
                                            or re.match(r"You've hit your \w+ limit", text)):
             since = epoch(e["timestamp"]) if e.get("timestamp") else None
-            return None if limit_over(text, since, account, now()) else text
+            over = (limit_over(text, since, account, now())
+                    or pid and resumed_elsewhere(pane, session, pid, account, since))
+            return None if over else text
         return None
     return None
 
@@ -1694,7 +1718,8 @@ def outdated(pane, sw, rule, ags, claudes):
         return None
     if sw["reason"] == "spill":
         return "the spill rule is no longer active"
-    if agent and not limit_hit((agent.get("agent_session") or {}).get("value"), rule["from"]):
+    if agent and not limit_hit((agent.get("agent_session") or {}).get("value"), rule["from"],
+                               pane, (claudes.get(pane) or (None,))[0]):
         return "it is no longer at its usage limit"
     return None
 
@@ -1756,7 +1781,8 @@ def spill_pass(ags, claudes, dry_run):
             continue
         sw = switches.get(pane)
         limit = (agent.get("agent_status") in ("idle", "done")
-                 and limit_hit((agent.get("agent_session") or {}).get("value"), on))
+                 and limit_hit((agent.get("agent_session") or {}).get("value"), on, pane,
+                               claudes[pane][0]))
         if limit and (sw or {}).get("reason") != "limit":
             switches[pane] = {"account": rule["to"], "time": at, "when": "idle",
                               "reason": "limit", "why": f"it hit the usage limit ({limit})"}
