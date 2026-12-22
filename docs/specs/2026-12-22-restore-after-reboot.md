@@ -1,6 +1,6 @@
 # After a reboot an agent comes back as it was
 
-Status: draft, waiting for approval. No tests or code yet.
+Status: approved 2026-12-22. Checked against herdr 0.9.5 with `tests/live_restore.py`; the tests are written, the code is not.
 
 ## Problem
 
@@ -40,7 +40,9 @@ pane and at a restart types it instead of `claude --resume <id>`. From the docum
 - Panes are resumed once a client is attached, 100 ms apart, not at boot itself.
 - A name survives a restart only for an agent started with `herdr agent start`.
 
-No setting changes the default command. This has been read, not tried: see "What can't be checked here".
+No setting changes the default command. `tests/live_restore.py` confirmed all of this on 2026-12-22 with a stand-in `claude`: the
+saved command is typed once, with its flags and `CLAUDE_CONFIG_DIR`, also at a second restart with no new report between.
+A report sent as soon as `claude` starts is refused; 0.4 s later it was accepted.
 
 ## Behaviour
 
@@ -59,10 +61,10 @@ Nothing has to recognise a restored agent in order to restore it: herdr runs the
 agent that somebody starts or resumes by hand never gets it. The other parts use the status file `agents/<pane>.json`, which
 keeps the session, pid, account and flags of the last turn end or fresh start:
 
-- **Came back, not used yet** (rule 3): the record is of the session in the pane, but its process is gone. This also holds for
+- **Came back, not used yet** (rule 3): the record is of the session in the pane, a `claude` runs there, and it is not the recorded process, which is gone. This also holds for
   a session resumed by hand, where waiting for its first turn is right too.
 - **Came back differently** (rule 4): the same, and the running command is exactly `claude --resume <id>` without
-  `CLAUDE_CONFIG_DIR`, as herdr types it by default, while the record has another account or other flags. A person who
+  `CLAUDE_CONFIG_DIR`, as herdr types it by default, while the record has another account or any flags. A person who
   types exactly that gets the same alert, which changes nothing.
 
 ### Cost
@@ -83,7 +85,8 @@ account; nothing here adds to that. A turn end gets one short background call to
 - AC4. For `resume` and `fork` the hook does nothing else: the status file and the lineage state stay unchanged.
 - AC5. The report runs detached, so the hook doesn't wait for it. On `resume_not_accepted` it tries again, five times in all, one
   second apart, always with the `--seq` of the moment the hook ran, so a late report can't replace a newer one.
-- AC6. Subagents, background sessions, and a `claude` started from inside another one's turn (`claude -p`) report nothing.
+- AC6. Subagents, background sessions, and a `claude` started from inside another one's turn (`claude -p`) report nothing. The last
+  one is known by a second `claude` among its ancestors with the same `HERDR_PANE_ID`.
 - AC7. A command that herdr would refuse (apostrophe, control character, more than 64 arguments or 8 KiB) isn't sent. This, an older
   herdr, or any other refusal is one line in `respawn.log` per session, and never an error for the agent.
 
@@ -120,14 +123,21 @@ account; nothing here adds to that. A turn end gets one short background call to
 
 ## Design
 
-- `hooks/context-handoff.py`: a function that builds the command from the status fields, a `--report-resume` mode that
-  sends it with the retries of AC5, and its start from `main()` through `orch_os.spawn_detached`. Source id: `context-handoff`.
+- `hooks/context-handoff.py`, called by the tests under these names:
+  - `resume_command(session, config, relaunch)`: the command as a list; `config` is the agent's `CLAUDE_CONFIG_DIR` or None.
+    None on Windows.
+  - `resume_refused(command)`: why herdr would refuse it, or None.
+  - `--report-resume <json>` → `report_resume(job)`, with `pane`, `session`, `seq` and `command` in the job. It sends the report with the
+    retries of AC5. `main()` starts it through `orch_os.spawn_detached`, after everything else a turn end does.
+    Source id: `context-handoff`.
 - `hooks/context-handoff-install.py`: the SessionStart matcher becomes `^(startup|resume|clear|compact|fork)$`. Today
   the installer skips a hook that is already in `settings.json`; it has to update the old matcher. Each machine needs one
   `install.sh` run. A running agent is covered from its next turn end.
-- `hooks/orch.py`: `came_back(pane, agent)` (record of this session, process gone, checked with `claude_of`), used by
-  `idle_switches`. A pass over names and differences runs before `retry_takeovers`, so a takeover copies the right name.
-- New file `names.json`: pane → session, pid, name. The processes already reported for AC15 are kept there too.
+- `hooks/orch.py`: `came_back(pane, agent, claudes)`: the status record if the agent came back and wasn't used yet, else None.
+  The pid in `claudes` differs from the recorded one, and `claude_of` says that the recorded one is gone: `claudes` can also
+  hold a nested `claude`. Used by `idle_switches`. A pass over names and differences runs before `retry_takeovers`, so a takeover copies the right name.
+- New file `names.json`: pane → session, pid, name. A pane without an agent keeps its entry: herdr brings agents back only once a
+  client is attached. The processes already reported for AC15 are kept there too.
 - Docs: `docs/handoffs.md`, `docs/orch.md` (Accounts, event kinds) and the file list in `docs/install.md`.
 
 Rejected:
@@ -141,35 +151,42 @@ Rejected:
 
 ## What can't be checked here
 
-A real reboot is not needed for most of it. herdr documents a way to test a restore: a separate named session, which is its
-own server. `herdr --session <name>`, an agent in a pane, `herdr session stop <name>`, start it again. With a stand-in
-`claude` first on `PATH` that writes down its arguments and environment, this shows what herdr really types, at no model
-cost and without touching the normal session. It is not run yet (open question 1).
+Most of it needs no reboot: `tests/live_restore.py` stops and starts a herdr session of its own, which is its own server, with a
+stand-in `claude` that writes down its arguments and environment. No model is called and the normal session isn't touched.
 
-Only a real reboot shows whether herdr saves the command in time when the machine goes down and the agents exit at the
-same moment. herdr drops the command when `claude` exits, as it does the session id. The session ids survived both boots,
-so the command should too. After the next reboot the owner makes for another reason, check `ps` for account and flags, the
+**A `claude` that ends before herdr saves is not restored at all**, with or without this feature. herdr drops the reported
+command and the session id when the process exits, so it has nothing left to resume. In the live check, an agent that ended
+0.5 s or 2 s before the server stopped was never restored. One that ended at the same moment was restored in two runs of three.
+
+Only a real reboot shows who is first when the machine goes down. herdr asks systemd-logind for a short delay to save, and the
+session ids survived both boots, so the command should too. After the next reboot the owner makes for another reason, check `ps` for account and flags, the
 names in `herdr agent list`, and `events.jsonl` for `restore`.
 
 ## Tests
 
 | AC | Level | Test | Proves |
 | --- | --- | --- | --- |
-| 1, 2 | unit | `test_the_resume_command_has_the_account_and_flags` (accounts 1 and 2, with and without skip-permissions) | the exact command |
-| 7 | unit | `test_a_command_herdr_would_refuse_is_not_sent` | the limits, and one log line |
+| 1, 2 | unit | `test_the_resume_command_has_the_account_and_flags` (accounts 1 and 2, with and without skip-permissions) | the exact command; none on Windows |
+| 7 | unit, integration | `test_what_herdr_refuses_is_known`, `test_a_command_herdr_would_refuse_is_not_sent` | the limits; one log line per session |
 | 1, 5 | integration, herdr stub | `test_a_turn_end_reports_the_resume_command` | the hook, the detached process and the call |
-| 5 | integration | `test_a_report_that_comes_too_early_is_tried_again_with_its_first_seq` | the retry, without real waiting |
-| 3, 4 | integration | `test_every_session_start_reports_and_a_resume_changes_nothing_else` | `/clear` names the new session; the status file stays |
-| 6 | integration | `test_a_claude_inside_another_ones_turn_reports_nothing` | the main session isn't replaced |
+| 5, 7 | integration, herdr stub | `test_a_report_that_comes_too_early_is_tried_again_with_its_first_seq`, `test_a_report_that_fails_is_one_log_line` | the retry, without real waiting |
+| 3, 4 | integration | `test_every_session_start_reports_the_new_session`, `test_a_resumed_session_only_reports` | `/clear` names the new session; the status file stays |
+| 6 | integration | `test_a_claude_inside_another_ones_turn_reports_nothing`, `test_a_background_session_and_a_subagent_report_nothing` | the main session isn't replaced |
 | 3 | integration | `test_the_installer_sets_the_wider_matcher` | an old install is updated |
-| 8, 9, 10 | integration, fake fleet | `test_a_name_comes_back_with_its_session` and one test each for removed and refused | names |
-| 11, 12, 13, 14 | integration, fake fleet | `test_a_boot_starts_no_wave_of_handoffs` and one test each for the other three | the rule waits, then works |
-| 15, 16 | integration, fake fleet | `test_an_agent_that_came_back_differently_is_reported_once` and its dry run | the alert, and no action |
-| 1, 2, 8 | E2E, by hand | `tests/live_restore.py`, a real herdr in its own named session with a stand-in `claude` | herdr accepts, saves and types the command |
+| 8, 9, 10 | integration, fake fleet | `test_a_name_comes_back_with_its_session`, `test_a_name_somebody_changed_is_not_put_back`, `test_a_name_herdr_refuses_is_logged_once` | names |
+| 11, 12, 13, 14 | integration, fake fleet | `test_a_boot_starts_no_wave_of_handoffs`, `test_a_switch_waits_for_the_first_turn_of_an_agent_that_came_back`, `test_an_agent_that_did_not_come_back_is_switched_as_before` (guards today's behaviour, passes already) | the rule waits, then works |
+| 15, 16 | integration, fake fleet | `test_agents_that_came_back_differently_are_reported_once`, `test_an_agent_that_came_back_as_it_was_is_not_reported`, `test_a_dry_run_restores_and_reports_nothing` | the alert, and no action |
+| 1, 2, 3, 8 | E2E, by hand | `tests/live_restore.py hook`: a real herdr in its own named session, our hook and watchdog, a stand-in `claude` | the whole way: report, restart, same account, flags and name |
+| | E2E, by hand | `tests/live_restore.py herdr` | what this design needs from herdr; passes already |
 
 pytest doesn't collect the E2E script, because it needs herdr installed. It is run before the merge and its output goes in the PR.
 
+AC4 changes one existing test: `test_context_tokens_are_recorded_at_session_start_and_during_the_turn` sent the source `resume`,
+which the installed matcher never let through. It now sends `startup`.
+
 ## Open questions
+
+Decided 2026-12-22: 1 yes, 2 no cap here, 3 yes but separately, 4 only report.
 
 1. **May the E2E script start and stop its own named herdr session?** Recommendation: yes. The brief says not to stop herdr;
    this is another server with its own socket, stopped by name. The design depends on what it shows, so run it before

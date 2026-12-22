@@ -51,6 +51,24 @@ def test_a_fresh_install_has_everything_it_runs(home):
     assert out.returncode == 0
 
 
+def test_the_installer_sets_the_wider_matcher(home):
+    """Also over an older install: a resumed session reports its resume command to herdr."""
+    wide = "^(startup|resume|clear|compact|fork)$"
+    run(home, "install.sh")
+    [group] = settings(home)["hooks"]["SessionStart"]
+    assert group["matcher"] == wide
+
+    old = settings(home)
+    old["hooks"]["SessionStart"][0]["matcher"] = "^(startup|clear|compact)$"
+    old["hooks"]["SessionStart"].append({"matcher": "startup", "hooks": [
+        {"type": "command", "command": "my-own-hook"}]})
+    (home / ".claude" / "settings.json").write_text(json.dumps(old))
+    run(home, "install.sh")
+
+    ours, mine = settings(home)["hooks"]["SessionStart"]
+    assert ours["matcher"] == wide and mine["matcher"] == "startup"
+
+
 def test_your_own_settings_stay(home):
     (home / ".claude").mkdir()
     (home / ".claude" / "settings.json").write_text(json.dumps(OWN))

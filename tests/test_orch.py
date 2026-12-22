@@ -2142,6 +2142,203 @@ def test_a_dry_run_changes_nothing_on_disk(world, accounts, tmp_path, monkeypatc
     assert files() == before and pushed() == sent and accounts == []
 
 
+# --- after a reboot -------------------------------------------------------------------------------
+
+@pytest.fixture
+def boot(world, accounts, monkeypatch):
+    """A fleet that herdr restored: boot(pane, ...) puts an agent back, idle, in a new process
+    (pid 5000 and up) while its status file is still from before. `boot.argv` is what each runs."""
+    old = world.orch.pane_claudes
+    new, argv, called = {}, {}, []
+
+    def herdr(*args, **kw):
+        called.append(args)
+        return SimpleNamespace(returncode=boot.refuse, stdout="",
+                               stderr='{"error": {"code": "agent_name_taken"}}' if boot.refuse else "")
+
+    def boot(pane, account="1", args=(), name=None, **record):
+        idle_with_status(world, pane, **{"pid": 777, "account": "2", **record})
+        back(pane, account, args, name)
+
+    def back(pane, account="1", args=(), name=None, session="s-new"):
+        world.agent(pane, "idle", session=session)
+        if name:
+            world.agents[pane]["name"] = name
+        pid = 5000 + len(argv)
+        new[pane] = (pid, account)
+        argv[pid] = ["claude", *args]
+    monkeypatch.setattr(world.orch, "herdr", herdr)
+    monkeypatch.setattr(world.orch, "pane_claudes", lambda: {**old(), **new})
+    monkeypatch.setattr(world.orch, "is_claude", lambda pid: pid == 4242 or pid in argv)
+    monkeypatch.setattr(world.orch.orch_os, "argv", lambda pid: argv[pid])
+    monkeypatch.setattr(world.orch.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": next(
+        (p for p, (n, _) in new.items() if n == pid), W1)})
+    boot.back, boot.new, boot.refuse = back, new, 0
+    boot.renames = lambda: [c[2:] for c in called if c[:2] == ("agent", "rename")]
+    return boot
+
+
+HERDRS = ("--resume", "s-new")  # herdr's own command: no account, no flags
+
+
+def fire(world):
+    world.run("account", "--spill", "1:98:2")
+    usage_at(world, 98)
+
+
+def test_a_boot_starts_no_wave_of_handoffs(world, accounts, boot):
+    panes = [f"w1:p{n}" for n in range(10, 20)]
+    for n, pane in enumerate(panes):
+        boot(pane, args=HERDRS, context_tokens=300_000 if n % 2 else 20_000)
+    fire(world)
+
+    for _ in range(3):
+        world.run("watchdog")
+        world.t += 300
+        usage_at(world, 98)
+
+    assert accounts.handoffs == [] and accounts == [] and world.prompts == []
+    queued = pending(world)
+    assert set(queued) == set(panes) and {s["reason"] for s in queued.values()} == {"spill"}
+
+
+@pytest.mark.parametrize("by", ["the rule", "hand"])
+def test_a_switch_waits_for_the_first_turn_of_an_agent_that_came_back(world, accounts, boot, by):
+    boot(W1, args=HERDRS, context_tokens=300_000)
+    if by == "hand":
+        world.run("account", W1, "2", "--when-idle")
+    else:
+        fire(world)
+    world.run("watchdog")
+    assert accounts.handoffs == [] and W1 in pending(world)
+
+    idle_with_status(world, W1, pid=boot.new[W1][0], context_tokens=300_000)  # it was used
+    world.run("watchdog")
+
+    assert [h[0] for h in accounts.handoffs] == [W1]
+
+
+@pytest.mark.parametrize("why", ["its process runs", "no record of its session"])
+def test_an_agent_that_did_not_come_back_is_switched_as_before(world, accounts, boot, why):
+    boot(W1, args=HERDRS, context_tokens=300_000, pid=4242 if why == "its process runs" else 777)
+    if why != "its process runs":  # another session than the record's
+        boot.back(W1, session="s-other")
+    fire(world)
+
+    world.run("watchdog")
+
+    assert [h[0] for h in accounts.handoffs] == [W1]
+
+
+def test_a_name_comes_back_with_its_session(world, accounts, boot):
+    idle_with_status(world, W1, account="2")
+    world.agents[W1]["name"] = "spare"
+    world.agent(W2, "idle")
+    world.run("watchdog")
+    del world.agents[W1]  # herdr is back, but restores agents only once a client is attached
+    world.run("watchdog")
+
+    boot.back(W1, "2")
+    world.run("watchdog")
+    assert boot.renames() == [(W1, "spare")]
+
+    world.agents[W1]["name"] = "spare"
+    world.run("watchdog")
+    assert len(boot.renames()) == 1
+    boot.back(W1, "2", session="s-other")  # someone else's session in that pane
+    world.run("watchdog")
+    assert len(boot.renames()) == 1
+
+
+@pytest.mark.parametrize("now, expected", [(None, []), ("lead", [(W1, "lead")])],
+                         ids=["removed", "changed"])
+def test_a_name_somebody_changed_is_not_put_back(world, accounts, boot, now, expected):
+    idle_with_status(world, W1, account="2")
+    world.agents[W1]["name"] = "spare"
+    world.run("watchdog")
+    world.agents[W1]["name"] = now
+    world.run("watchdog")
+
+    boot.back(W1, "2")
+    world.run("watchdog")
+
+    # The control: a name that was there last does come back.
+    idle_with_status(world, W2, account="2")
+    world.agents[W2]["name"] = "tester"
+    world.run("watchdog")
+    boot.back(W2, "2")
+    world.run("watchdog")
+    assert [r for r in boot.renames() if r[0] == W1][:1] == expected
+    assert (W2, "tester") in boot.renames()
+
+
+def test_a_name_herdr_refuses_is_logged_once(world, accounts, boot):
+    idle_with_status(world, W1, account="2")
+    world.agents[W1]["name"] = "spare"
+    world.run("watchdog")
+    boot.back(W1, "2")
+    boot.refuse = 1
+
+    world.run("watchdog")
+    world.run("watchdog")
+
+    assert boot.renames() == [(W1, "spare")]
+    [event] = [e for e in world.events() if "spare" in e["body"]]
+    assert event["kind"] == "restore" and event["pane"] == W1
+
+
+def test_agents_that_came_back_differently_are_reported_once(world, accounts, boot, tmp_path,
+                                                             monkeypatch):
+    pushed = push_log(tmp_path, monkeypatch)
+    boot(W1, args=HERDRS)
+    boot(W2, args=HERDRS, account="1", relaunch=["--effort", "high"])  # the right account, no flags
+
+    world.run("watchdog")
+    world.run("watchdog")
+
+    [event] = [e for e in world.events() if e["kind"] == "restore"]
+    for part in (W1, W2, "account 2", "--dangerously-skip-permissions", "--effort high"):
+        assert part in event["body"]
+    assert len(pushed()) == 1
+    assert accounts == [] and accounts.handoffs == [] and world.prompts == []  # left as they are
+
+    boot.back(W1, args=HERDRS)  # the next boot: another process
+    world.run("watchdog")
+    [_, event] = [e for e in world.events() if e["kind"] == "restore"]
+    assert W1 in event["body"] and W2 not in event["body"]
+
+
+def test_an_agent_that_came_back_as_it_was_is_not_reported(world, accounts, boot):
+    flags = ["--dangerously-skip-permissions", "--model", "claude-haiku-5-5"]
+    boot(W1, account="2", args=[*HERDRS, *flags])  # with the command we reported
+    boot("w1:p3", args=["--resume", "s-new", "--verbose"])  # by hand, on another account
+    boot(W2, args=HERDRS)  # the control
+
+    world.run("watchdog")
+
+    [event] = [e for e in world.events() if e["kind"] == "restore"]
+    assert W2 in event["body"] and W1 not in event["body"] and "w1:p3" not in event["body"]
+
+
+def test_a_dry_run_restores_and_reports_nothing(world, accounts, boot, capsys):
+    idle_with_status(world, W1, account="2")
+    world.agents[W1]["name"] = "spare"
+    world.run("watchdog")
+    boot.back(W1, args=HERDRS)
+    boot(W2, args=HERDRS)
+
+    def files():
+        return {p: p.read_bytes() for p in world.root.rglob("*") if p.is_file()}
+    before = files()
+    capsys.readouterr()
+
+    world.run("watchdog", "--dry-run")
+
+    out = capsys.readouterr().out
+    assert files() == before and boot.renames() == []
+    assert f"would name {W1} spare" in out and f"would report {W2}" in out
+
+
 def test_is_claude(world):
     assert world.orch.is_claude(os.getpid()) is False  # pytest
     assert world.orch.is_claude(None) is False and world.orch.is_claude(2 ** 30) is False
