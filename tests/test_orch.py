@@ -1973,6 +1973,118 @@ def test_an_agent_at_its_limit_is_switched_at_the_next_pass(world, accounts, tmp
     assert any("usage limit" in e["body"] for e in world.events() if e["kind"] == "account")
 
 
+def pending(world):
+    return json.loads((world.root / "accounts.json").read_text())["switch"]
+
+
+def queue(world, active=True, **switches):
+    """The rule 1:98:2, fired or not, with these pending switches (w1_p1="spill"; None is one
+    queued by hand)."""
+    world.root.mkdir(parents=True, exist_ok=True)
+    fired = {"window": "seven_day", "used": 98, "since": T0, "resets_at": T0 + 86400}
+    (world.root / "accounts.json").write_text(json.dumps({
+        "spill": {"from": "1", "at": 98, "to": "2", "time": T0, "active": fired if active else None},
+        "switch": {pane.replace("_", ":"): dict(
+            {"account": "2", "time": T0, "when": "idle"}, **({"reason": reason} if reason else {}))
+            for pane, reason in switches.items()}}))
+
+
+@pytest.mark.parametrize("how", ["reset", "reading", "ended before"])
+def test_the_rules_pending_switches_go_when_it_stops_being_active(world, accounts, how):
+    queue(world, active=how != "ended before", w1_p1="spill", w1_p2=None)
+    for pane in (W1, W2):
+        world.agent(pane, "working")
+        world.turn_end(pane)
+    if how == "reset":
+        world.t = T0 + 86400
+    elif how == "reading":
+        usage_at(world, 3)
+
+    world.run("watchdog")
+
+    assert active_spill(world) is None
+    assert set(pending(world)) == {W2}  # by hand: kept
+
+
+def test_a_limit_switch_outlives_the_rule_only_while_its_agent_is_at_the_limit(world, accounts):
+    queue(world, active=False, w1_p1="limit", w1_p2="limit")
+    for pane in (W1, W2):
+        world.agent(pane, "working")
+        world.turn_end(pane)
+    transcript(world, f"s-{W1}", PROMPT, LIMIT, PROMPT)
+    transcript(world, f"s-{W2}", PROMPT, LIMIT, PROMPT, REPLY)
+
+    world.run("watchdog")
+
+    assert set(pending(world)) == {W1}
+
+
+def test_the_rules_switches_go_with_their_agent(world, accounts):
+    queue(world, w1_p1="spill", w1_p2="limit", w1_p3=None, w1_p4="spill")
+    world.agent("w1:p4", "working")
+
+    world.run("watchdog")
+
+    assert set(pending(world)) == {"w1:p3", "w1:p4"}  # by hand, and one with its agent
+
+
+@pytest.mark.parametrize("ags", [{}, None], ids=["empty", "failed"])
+def test_no_agent_list_drops_no_switch(world, accounts, monkeypatch, ags):
+    queue(world, w1_p1="spill", w1_p2="limit")
+    monkeypatch.setattr(world.orch, "agents", lambda: ags)
+
+    world.run("watchdog")
+
+    assert set(pending(world)) == {W1, W2}
+
+
+def test_a_pane_whose_claude_still_runs_keeps_its_switch(world, accounts):
+    queue(world, w1_p1="spill")  # herdr lists other agents, not this one
+    world.turn_end(W1)
+
+    world.run("watchdog")
+
+    assert set(pending(world)) == {W1}
+
+
+@pytest.mark.parametrize("fields", [{"trying": T0 - 60, "failed": None}, {}],
+                         ids=["running", "waiting for its retry"])
+def test_a_pane_in_a_takeover_keeps_its_switch(world, accounts, failed, fields):
+    queue(world, w1_p1="spill", w1_p2="spill")  # W1: the old agent is out, the new one not in yet
+    failed.write(**fields)
+    failed.shell = "busy"
+
+    world.run("watchdog")
+
+    assert set(pending(world)) == {W1}
+
+
+@pytest.mark.parametrize("state", ["ends", "fires", "there already", "run over", "lead missing"])
+def test_a_dry_run_changes_nothing_on_disk(world, accounts, tmp_path, monkeypatch, state):
+    pushed = push_log(tmp_path, monkeypatch)
+    queue(world, active=state != "fires", w1_p1="spill", w1_p3="limit")
+    idle_with_status(world, W1, account="2" if state == "there already" else "1")
+    if state in ("run over", "lead missing"):
+        start_run(world)
+    if state == "ends":
+        world.t = T0 + 86400
+    elif state == "fires":
+        usage_at(world, 99)
+    elif state == "run over":
+        world.t = T0 + 9 * 3600
+    elif state == "lead missing":
+        world.agents.pop(BOSS)
+        (world.root / "watchdog.json").write_text(json.dumps({BOSS: {"missing": T0 - 3600}}))
+
+    def files():
+        return {p: p.read_bytes() for p in world.root.rglob("*") if p.is_file()}
+    before, sent = files(), pushed()
+
+    world.run("watchdog", "--dry-run")
+
+    assert files() == before and pushed() == sent and accounts == []
+
+
 def test_is_claude(world):
     assert world.orch.is_claude(os.getpid()) is False  # pytest
     assert world.orch.is_claude(None) is False and world.orch.is_claude(2 ** 30) is False

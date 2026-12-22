@@ -1131,6 +1131,9 @@ def cmd_watchdog(args):
             continue
         ws = state.setdefault(orch, {})
         if not active(run, at):
+            if args.dry_run:
+                print(f"would end the run of {orch}")
+                continue
             run["ended"] = at
             save(run_path(orch), run)
             emit("run-ended", f"Run ended: {orch} on {host}",
@@ -1164,6 +1167,9 @@ def cmd_watchdog(args):
             since = ws.setdefault(status, at)
             grace = MISSING_GRACE if status == "missing" else BLOCKED_GRACE
             if at - since >= grace and ws.get("alerted") != status:
+                if args.dry_run:
+                    print(f"would alert: Orchestrator {status}: {orch} on {host}")
+                    continue
                 ws["alerted"] = status
                 emit(f"orch-{status}", f"Orchestrator {status}: {orch} on {host}",
                      "no agent in the orchestrator pane (failed takeover?)" if status == "missing"
@@ -1203,7 +1209,8 @@ def cmd_watchdog(args):
                  ("the same problem after " + str(IGNORED) + " nudges:" if prompted
                   else "could not prompt it:") + "".join(f"\n- {r}" for r in reasons.values()),
                  orch, push=True)
-    save(state_path, state)
+    if not args.dry_run:
+        save(state_path, state)
     return 0
 
 
@@ -1411,7 +1418,8 @@ def idle_switches(ags, claudes, dry_run):
         if sw.get("when") != "idle" or (agent or {}).get("agent_status") not in ("idle", "done"):
             continue
         if (claudes.get(pane) or (None, None))[1] == str(sw["account"]):
-            already_there(pane, sw)
+            if not dry_run:
+                already_there(pane, sw)
             continue
         session = (agent.get("agent_session") or {}).get("value")
         st = status_of(pane)
@@ -1564,12 +1572,31 @@ def spill_end(rule):
                                        or {}).get("resets_at")
 
 
+def outdated(pane, sw, rule, ags, claudes):
+    """Whether a pending switch the spill rule queued has lost its reason: its agent is gone, or
+    the rule is no longer active (a "limit" one then holds while its agent is at the limit).
+    Gone takes more than herdr not listing it: herdr lists other agents, and no claude process
+    runs in the pane. A pane in a takeover (running, or failed and to be retried) has no agent
+    for a while, so its switch is left alone."""
+    if (sw.get("reason") not in ("spill", "limit")
+            or (ROOT / "takeovers" / f"{slug(pane)}.json").exists()):
+        return False
+    agent = ags.get(pane)
+    if ags and not agent and pane not in claudes:
+        return True
+    if rule.get("active"):
+        return False
+    return sw["reason"] == "spill" or bool(
+        agent and not limit_hit((agent.get("agent_session") or {}).get("value")))
+
+
 def spill_pass(ags, claudes, dry_run):
     """Watchdog: the spill rule (`orch account --spill FROM:PCT:TO`). Once account FROM's week
     or 5-hour window is at PCT% or more (fresh capture only; stale data counts as unknown),
     every agent on FROM gets a pending when-idle switch to TO. An agent on FROM whose last turn
     ended at the usage limit gets one marked "limit", which is resumed at once. The rule ends
-    when a fresh reading is under PCT%, or when the window that fired it resets."""
+    when a fresh reading is under PCT%, or when the window that fired it resets. Its switches
+    that are outdated() are dropped."""
     path = ROOT / "accounts.json"
     acc = load(path)
     rule = acc.get("spill")
@@ -1578,10 +1605,15 @@ def spill_pass(ags, claudes, dry_run):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import orch_usage
     at = now()
+
+    def tell(*event, **extra):
+        if not dry_run:
+            emit(*event, **extra)
+
     usage = orch_usage.windows_report(ROOT, at).get(rule["from"])
     resets = spill_end(rule)
     if resets and resets <= at:
-        emit("spill", f"Account {rule['from']}'s {rule['active']['window']} window has reset",
+        tell("spill", f"Account {rule['from']}'s {rule['active']['window']} window has reset",
              "new agents on it stay there", None)
         rule["active"] = None
     if usage and not usage["stale"]:
@@ -1593,14 +1625,21 @@ def spill_pass(ags, claudes, dry_run):
         if hot and not rule.get("active"):
             rule["active"] = hot
             acc["moved"], acc["failed"] = {}, {}
-            emit("spill", f"Account {rule['from']} at {hot['used']}%: moving to {rule['to']}",
+            tell("spill", f"Account {rule['from']} at {hot['used']}%: moving to {rule['to']}",
                  f"its {hot['window']} window reached {rule['at']}%; its agents move to account "
                  f"{rule['to']} at their next turn end or when idle", None, push=True, **hot)
         elif not hot and rule.get("active"):
             rule["active"] = None
-            emit("spill", f"Account {rule['from']} is under {rule['at']}% again",
+            tell("spill", f"Account {rule['from']} is under {rule['at']}% again",
                  "new agents on it stay there", None)
     switches = acc.setdefault("switch", {})
+    for pane in [p for p, sw in switches.items() if outdated(p, sw, rule, ags, claudes)]:
+        sw = switches.pop(pane)
+        tell("account", f"Account switch dropped: {pane}",
+             "its agent is gone" if pane not in ags and pane not in claudes
+             else "the spill rule is no longer active" if sw["reason"] == "spill"
+             else "it is no longer at its usage limit", pane, account=sw["account"],
+             when=sw.get("when"), reason=sw["reason"])
     for pane, agent in sorted(ags.items()):
         on, failed = (claudes.get(pane) or (None, None))[1], (acc.get("failed") or {}).get(pane)
         if failed and on == rule["to"]:
@@ -1620,7 +1659,7 @@ def spill_pass(ags, claudes, dry_run):
                                       f"of its {rule['active']['window']} window")}
         else:
             continue
-        emit("account", f"Account switch queued: {pane}",
+        tell("account", f"Account switch queued: {pane}",
              f"moves to account {rule['to']} when idle: {switches[pane]['why']}", pane,
              account=rule["to"], when="idle", reason=switches[pane]["reason"])
     if dry_run:
