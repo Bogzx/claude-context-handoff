@@ -2218,8 +2218,12 @@ def boot(world, accounts, monkeypatch):
     monkeypatch.setattr(world.orch, "pane_claudes", lambda: {**old(), **new})
     monkeypatch.setattr(world.orch, "is_claude", lambda pid: pid == 4242 or pid in argv)
     monkeypatch.setattr(world.orch.orch_os, "argv", lambda pid: argv[pid])
-    monkeypatch.setattr(world.orch.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": next(
-        (p for p, (n, _) in new.items() if n == pid), W1)})
+
+    def environ(pid):
+        pane, account = next(((p, a) for p, (n, a) in new.items() if n == pid), (W1, "1"))
+        return {"HERDR_PANE_ID": pane, **({} if account == "1" else {
+            "CLAUDE_CONFIG_DIR": str(world.orch.account_dir(account))})}
+    monkeypatch.setattr(world.orch.orch_os, "environ", environ)
     monkeypatch.setattr(world.orch.orch_os, "parent", lambda pid: 0)  # not this machine's processes
     boot.back, boot.new, boot.refuse = back, new, 0
     boot.renames = lambda: [c[2:] for c in called if c[:2] == ("agent", "rename")]
@@ -2366,6 +2370,16 @@ def test_an_agent_that_came_back_as_it_was_is_not_reported(world, accounts, boot
 
     [event] = [e for e in world.events() if e["kind"] == "restore"]
     assert W2 in event["body"] and W1 not in event["body"] and "w1:p3" not in event["body"]
+
+
+def test_an_agent_without_flags_that_came_back_on_its_account_is_not_reported(world, accounts, boot):
+    boot(W1, account="2", args=HERDRS, relaunch=[])  # the command line is herdr's, the account isn't
+    boot(W2, args=HERDRS, relaunch=[])  # the control: it came back on account 1
+
+    world.run("watchdog")
+
+    [event] = [e for e in world.events() if e["kind"] == "restore"]
+    assert W2 in event["body"] and W1 not in event["body"]
 
 
 def test_a_dry_run_restores_and_reports_nothing(world, accounts, boot, capsys):

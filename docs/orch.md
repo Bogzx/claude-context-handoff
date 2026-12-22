@@ -169,7 +169,9 @@ message ("You've hit your weekly limit · resets ...", an API error `rate_limit`
 account 2 at the next pass, unless the window that message names has reset since: then the agent stays, and a switch
 still pending for that limit is dropped if the rule isn't active. When the reset time is unknown, the limit counts as
 still there. An agent that hit another account's limit and was then resumed on account 1 by hand isn't at its limit
-either: its process started after the message, and its last turn end was on the other account. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
+either: its process started after the message, and its last turn end was on the other account. An agent that hit
+account 2's limit on its first turn there, before any turn end, still counts as at its limit after being resumed on
+account 1. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
 `--spill off` turns the rule off and drops the switches it queued. The rule and whether it has fired show in
 `orch account --json` and `orch status --json`.
 

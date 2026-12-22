@@ -1408,6 +1408,20 @@ def test_a_takeover_still_fails_unless_herdr_says_the_pane_is_gone(hook, takeove
     assert "FAILED" in (hook.ROOT / "respawn.log").read_text()
 
 
+def test_an_account_switch_whose_pane_was_closed_still_fails(hook, switch, herdr_stub, ticking,
+                                                             monkeypatch, capsys):
+    """Somebody waits for its answer, and it has no handoff to name."""
+    job, _ = switch
+    herdr_stub[1](closes_on=["pane", "run"])
+    pushed = pushes(hook, monkeypatch)
+
+    assert hook.respawn(job) is False
+
+    assert pushed == ["account-failed"] and "no ready agent" in capsys.readouterr().err
+    events = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
+    assert [e["kind"] for e in events] == ["account-failed"]
+
+
 def test_a_retry_finds_the_pane_free_and_finishes_the_takeover(hook, takeover, herdr_stub,
                                                                tmp_path):
     calls, configure = herdr_stub
