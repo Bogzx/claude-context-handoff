@@ -369,7 +369,8 @@ def test_a_question_without_options_or_default_says_neither(box, discord, thread
 
 @pytest.mark.parametrize("kind, extra", [
     ("account-failed", {}), ("respawn-dialog", {}), ("orch-missing", {}), ("orch-blocked", {}),
-    ("orch-stopped", {}), ("orch-not-acting", {}), ("test", {}), ("respawn-failed", {"final": True})])
+    ("orch-stopped", {}), ("orch-not-acting", {}), ("test", {}), ("restore", {}),
+    ("respawn-failed", {"final": True})])
 def test_problems_are_sent(box, discord, thread, kind, extra):  # AC2
     before = len(discord.sent())
     box.orch.emit(kind, "A title", "what happened", BOSS, push=True, **extra)
@@ -379,11 +380,22 @@ def test_problems_are_sent(box, discord, thread, kind, extra):  # AC2
 
 @pytest.mark.parametrize("kind, push, extra", [
     ("run-ended", True, {}), ("spill", True, {}), ("account", False, {}), ("report", False, {}),
-    ("respawn-failed", True, {"final": False})])
+    ("restore", False, {}), ("respawn-failed", True, {"final": False})])
 def test_the_rest_is_not_sent(box, discord, thread, kind, push, extra):  # AC2
     before = len(discord.requests)
     box.orch.emit(kind, "A title", "what happened", BOSS, push=push, **extra)
     assert len(discord.requests) == before
+
+
+def test_the_agents_that_came_back_differently_are_one_message(box, discord, thread):
+    """As the watchdog sends it: about several agents, so for the thread of no agent."""
+    before = len(discord.sent())
+    box.orch.emit("restore", "2 agent(s) came back differently on box1",
+                  "they are left as they are:\n- w1:p1 had account 2\n- w1:p2 had --effort high", None,
+                  push=True)
+    [message] = discord.sent()[before:]
+    assert "w1:p1 had account 2" in message["content"] and "w1:p2 had --effort high" in message["content"]
+    assert message["channel_id"] != thread
 
 
 def test_the_handoff_hooks_alerts_are_sent_too(box, discord, thread):  # AC2

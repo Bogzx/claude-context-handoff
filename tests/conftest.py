@@ -47,6 +47,18 @@ if os.name == "nt":
         "test_points_need_a_capture_from_before_the_window_opened": "no time.tzset",
         "test_report_lists_every_known_account_and_points_of_the_last_hour_and_today": "no time.tzset",
     }
+    SKIP_PREFIX.update(dict.fromkeys([
+        "test_the_resume_command_has_the_account_and_flags",
+        "test_a_turn_end_reports_the_resume_command",
+        "test_every_session_start_reports_the_new_session",
+        "test_a_resumed_session_only_reports",
+        "test_a_claude_inside_another_ones_turn_reports_nothing",
+        "test_a_background_session_and_a_subagent_report_nothing",
+        "test_a_command_herdr_would_refuse_is_not_sent",
+        "test_a_report_that_comes_too_early_is_tried_again_with_its_first_seq",
+        "test_a_report_that_fails_is_one_log_line",
+        "test_a_report_that_cannot_start_never_fails_the_turn_end",
+    ], "no resume command on Windows, which has no `env`"))
     SKIP_COLON = {
         "test_usage_has_the_api_shape_and_points_per_period",
         "test_points_are_null_while_the_window_opened_before_the_capture_began",

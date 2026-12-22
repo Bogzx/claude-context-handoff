@@ -2647,6 +2647,7 @@ def in_pane(hook, run, monkeypatch):
     monkeypatch.setattr(hook, "claude_pid", os.getpid)
     monkeypatch.setattr(hook.orch_os, "argv", lambda pid: [
         "claude", "--dangerously-skip-permissions", "--model", "old", "--resume", "s0", "fix it"])
+    monkeypatch.setattr(hook.orch_os, "parent", lambda pid: 0)  # not the claude that runs pytest
     return run
 
 
