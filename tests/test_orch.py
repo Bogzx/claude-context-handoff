@@ -2019,6 +2019,63 @@ def test_a_limit_switch_outlives_the_rule_only_while_its_agent_is_at_the_limit(w
     assert set(pending(world)) == {W1}
 
 
+FIVE_HOUR = "You've hit your 5-hour limit · resets 3pm (Europe/Bucharest)"
+WEEKLY = "You've hit your weekly limit · resets 7am (Europe/Bucharest)"
+
+
+@pytest.mark.parametrize("pending_one", [False, True], ids=["none pending", "one pending"])
+@pytest.mark.parametrize("text, window, length", [
+    (WEEKLY, "seven_day", 7 * 86400), (FIVE_HOUR, "five_hour", 5 * 3600)], ids=["week", "5 hours"])
+@pytest.mark.parametrize("when, moves", [
+    ("before the reset", True), ("after it", False), ("after it, with a new reading", False),
+    ("reset time unknown", True), ("other window reset", True)])
+def test_a_limit_moves_its_agent_only_until_its_window_resets(world, accounts, text, window,
+                                                              length, when, moves, pending_one):
+    queue(world, active=False, **({"w1_p1": "limit"} if pending_one else {}))
+    idle_with_status(world, W1, context_tokens=300_000)  # only a limit resumes one this large
+    transcript(world, "s-new", PROMPT, limit_at(T0 - 60, text))
+    other = "five_hour" if window == "seven_day" else "seven_day"
+    world.t = T0 + 3601
+    if when == "before the reset":
+        world.t = T0
+        usage_at(world, 90, window=window, resets_in=3600)
+    elif when == "after it":  # the last reading there was
+        usage_at(world, 90, window=window, resets_in=-1)
+    elif when == "after it, with a new reading":
+        usage_at(world, 3, window=window, resets_in=length - 1)
+    elif when == "other window reset":
+        usage_at(world, 90, window=other, resets_in=-1)
+
+    world.run("watchdog")
+
+    assert [j["pane"] for j in accounts] == ([W1] if moves else [])
+    assert accounts.handoffs == [] and (moves or pending(world) == {})
+    dropped = [e["body"] for e in world.events() if "switch dropped" in e["title"]]
+    assert dropped == (["it is no longer at its usage limit"] if pending_one and not moves else [])
+
+
+def test_a_limit_hit_again_after_the_reset_moves_its_agent(world, accounts):
+    queue(world, active=False)
+    idle_with_status(world, W1, context_tokens=300_000)
+    world.t = T0 + 7200
+    usage_at(world, 90, resets_in=7 * 86400 - 3600)  # the week began an hour ago
+    transcript(world, "s-new", PROMPT, limit_at(T0 - 60), PROMPT, limit_at(T0 + 7100))
+
+    world.run("watchdog")
+
+    assert [j["pane"] for j in accounts] == [W1]
+
+
+def test_a_dropped_switch_is_logged_with_the_reason_it_was_dropped_for(world, accounts):
+    queue(world, active=False, w1_p1="spill")
+    world.agents.clear()  # an empty list says nothing about the agent
+
+    world.run("watchdog")
+
+    [event] = [e for e in world.events() if "switch dropped" in e["title"]]
+    assert event["body"] == "the spill rule is no longer active" and pending(world) == {}
+
+
 def test_the_rules_switches_go_with_their_agent(world, accounts):
     queue(world, w1_p1="spill", w1_p2="limit", w1_p3=None, w1_p4="spill")
     world.agent("w1:p4", "working")
