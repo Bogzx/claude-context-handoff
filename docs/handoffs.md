@@ -118,9 +118,10 @@ it found is saved with the takeover right away, and a retry uses it again.
   `bridgeSessionId` in the new session's record, a `bridge-session` line in its transcript (both are written at
   launch, before any prompt) or "/remote-control is active" on screen. If none shows, it sends a bare
   `/remote-control` once (Claude Code 2.1.353 sends any words after it to the model as a prompt, so that fallback
-  gets an automatic name), closes a panel that opens with Esc, and checks again. An agent that is already working
-  doesn't get the command: it would wait behind the turn and open its panel later. If there is still none it logs that,
-  raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
+  gets an automatic name). If that opens the Remote Control panel, Esc closes it. Then it checks again. Only an idle
+  agent without a dialog gets the command: behind a turn it would wait and open its panel later. Esc is sent only to
+  that panel, known by "Disconnect this session" and "esc to close", never to a dialog of the agent's own turn. If
+  there is still no bridge it logs that, raises a `respawn-rc` alert and goes on with the takeover. It never sends the command to an agent that shows a
   bridge: there it opens a panel whose first choice disconnects. Once it has sent the command, it checks for that
   panel again before the takeover prompt, since the panel can show late, and closes it with Esc. If a dialog is still
   open 30 s later, the takeover sends nothing into it: it fails with the handoff saved, and the watchdog retries it as

@@ -33,17 +33,19 @@ def agent():
                 "agent_session": {"value": "s1"}, "terminal_title": cfg.get("title", "* w1")}
     if st["phase"] == "new":
         return {"pane_id": "w1:p1", "agent_status": st["new"], "agent_session": {"value": "s2"},
-                "terminal_title": cfg.get("new_title", "* w1")}
+                "terminal_title": st.get("title") or cfg.get("new_title", "* w1")}
     return None
 rc = 0
 if st["phase"] == "new" and args[:2] == ["agent", "list"] and "works_after" in cfg:
     st["lists"] = st.get("lists", 0) + 1  # someone else's message comes in after this many
-    if st["lists"] > cfg["works_after"]:
+    if st["lists"] == cfg["works_after"] + 1:
         st["new"] = "working"
 if args[:2] == ["agent", "get"]:
     print(json.dumps({"result": {"agent": agent() or {}}}))
 elif args[:2] == ["agent", "list"]:
     print(json.dumps({"result": {"agents": [a for a in [agent()] if a]}}))
+elif args[:2] == ["agent", "rename"]:  # the new agent got its name: what happens after that
+    st.update(cfg.get("after_rename") or {})
 elif st.get("dialog") and args[:2] in (["agent", "prompt"], ["agent", "send-keys"]):
     st["phase"] = "gone"  # its Enter picked "No, exit" at the trust question: Claude quit
 elif st.get("panel") and args[:2] == ["agent", "send-keys"] and args[3] == "escape":
@@ -2385,8 +2387,60 @@ def test_a_working_agent_is_prompted_only_if_it_is_the_takeovers_own(hook, busy,
 
 
 def test_a_stranger_who_starts_working_before_the_prompt_does_not_get_it(hook, busy):
-    assert busy(new="idle", works_after=2, someone_else=True, records="taken mid-turn") is False
-    assert prompts(busy.calls) == []
+    # idle through the launch and the 2 s after it, at work when the prompt is due
+    assert busy(new="idle", someone_else=True, after_rename={"new": "working"},
+                records="taken mid-turn") is False
+    assert prompts(busy.calls) == [] and "is not this takeover's" in busy.log()
+
+
+def test_a_message_answered_before_the_prompt_is_due_still_came_first(busy):
+    """It came in during the 2 s after the launch, and its turn was over soon."""
+    assert busy(new="idle", works_after=2, after_rename={"new": "idle"}) is True
+
+    [prompt] = prompts(busy.calls)
+    assert "Another message reached you" in prompt
+
+
+PERMISSION = "Do you want to proceed?\n 1. Yes\nEsc to cancel · Tab to amend"
+
+
+def escapes(calls):
+    return [c for c in calls() if c[:2] == ["agent", "send-keys"] and c[3] == "escape"]
+
+
+@pytest.mark.parametrize("then", [
+    {"new": "blocked"}, {"new": "idle", "panel": True}, {"new": "idle", "title": "claude agents"},
+    {"panel": True}], ids=["blocked", "an idle dialog", "the agents view", "a dialog at work"])
+def test_the_turn_that_came_first_keeps_its_dialog_while_remote_control_is_checked(hook, busy,
+                                                                                   then):
+    busy.job["carry"] = {"rc": "lead"}
+
+    assert busy(after_rename=then, panel=PERMISSION) is False
+
+    assert prompts(busy.calls) == [] and escapes(busy.calls) == []
+    assert record_of(hook)["tries"] == 1
+
+
+@pytest.mark.parametrize("cfg", [
+    {"rc_panel": True}, {"rc_by_command": True, "panel_after": 1}], ids=["at once", "later"])
+def test_a_dialog_that_opens_after_the_remote_control_command_gets_no_esc(hook, busy, tmp_path,
+                                                                          cfg):
+    """Someone's message can start a turn in those seconds, and its dialog isn't ours to close."""
+    busy.job["carry"] = {"rc": "lead"}
+    sessions = tmp_path / "acc" / "sessions"
+    sessions.mkdir()
+
+    assert busy(new="idle", panel=PERMISSION, sessions=str(sessions), **cfg) is False
+
+    assert prompts(busy.calls) == ["/remote-control"] and escapes(busy.calls) == []
+
+
+@pytest.mark.parametrize("screen, expected", [
+    (RC_PANEL, True), (" ".join(RC_PANEL.split()).replace(" ", "\n"), True), (PERMISSION, False),
+    ("Disconnect this session\n" + PERMISSION, False), ("Settings\n esc to close", False)],
+    ids=["the panel", "in a narrow pane", "a permission", "its words in the chat", "another panel"])
+def test_the_remote_control_panel_is_told_from_other_dialogs(hook, screen, expected):
+    assert hook.rc_panel_shown(screen) is expected
 
 
 def test_a_working_new_agent_gets_no_remote_control_command(hook, busy):

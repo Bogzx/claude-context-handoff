@@ -716,6 +716,14 @@ def dialog_shown(screen):
     return "esc to cancel" in tail or "esc to close" in tail
 
 
+def rc_panel_shown(screen):
+    """Whether the dialog on screen is the Remote Control panel, and not one of the agent's turn:
+    Esc closes this one only."""
+    words = screen.lower().split()
+    return ("esc to close" in " ".join(words[-8:])
+            and "disconnect this session" in " ".join(words[-60:]))
+
+
 def keep(name):
     """Whether the HANDOFF_KEEP_* setting `name` is on (the default)."""
     return os.environ.get(name, "").strip().lower() not in ("0", "false", "no", "off")
@@ -1201,11 +1209,17 @@ def respawn(job):
                 time.sleep(1)
             return False
 
+        def esc():
+            """Close the panel the command opened. Any other dialog belongs to a turn."""
+            out = herdr("agent", "read", pane, "--source", "visible", "--lines", "40", "--format",
+                        "text", timeout=20)
+            if out.returncode == 0 and rc_panel_shown(out.stdout or "") and not in_agents_view():
+                herdr("agent", "send-keys", pane, "escape")
+
         def close_panel():
             """The panel can show late (its first choice disconnects): the takeover prompt's
             Enter must not land on it."""
-            if at_dialog():
-                herdr("agent", "send-keys", pane, "escape")
+            esc()
             for _ in range(10):
                 if ready():
                     break
@@ -1215,12 +1229,13 @@ def respawn(job):
             return ""
         tried = f"--remote-control {rc_name}"
         # Behind a turn the command would wait, and open its panel with nobody here to close it.
-        if status() != "working":
+        # A turn that came first can also have stopped at a dialog by now.
+        sent = ready()
+        if sent:
             tried += " and /remote-control"
             herdr("agent", "prompt", pane, "/remote-control")
             time.sleep(2)
-            if at_dialog():
-                herdr("agent", "send-keys", pane, "escape")
+            esc()
             if wait():
                 close_panel()
                 say(f"Remote Control turned on with /remote-control (not named {rc_name!r})")
@@ -1230,7 +1245,8 @@ def respawn(job):
         herdr("notification", "show", "Takeover without Remote Control", "--body",
               f"{pane}: {text}")
         emit("respawn-rc", "Takeover without Remote Control", f"{pane}: {text}", pane, push=True)
-        close_panel()  # the takeover prompt goes to the input box, not a dialog
+        if sent:
+            close_panel()  # the takeover prompt goes to the input box, not a dialog
         return "; Remote Control did not come on"
 
     def leave():
@@ -1387,7 +1403,10 @@ def respawn(job):
                 return fail(f"no ready agent after running {command}"
                             + (f"; handoff at {saved}" if saved else ""))
             time.sleep(2)  # let the input box settle, or a late dialog show, before prompting
-            if ready() or at_work():
+            if ready():
+                break
+            if at_work():
+                spoken_first = True
                 break
         if job.get("retry"):  # asked now: at a dialog its hook hasn't run
             for _ in range(10):  # someone can have started another one meanwhile
