@@ -35,6 +35,13 @@ def agent():
         return {"pane_id": "w1:p1", "agent_status": st["new"], "agent_session": {"value": "s2"},
                 "terminal_title": st.get("title") or cfg.get("new_title", "* w1")}
     return None
+def refuse(code):
+    print(json.dumps({"error": {"code": code, "message": "no"}}), file=sys.stderr)
+    sys.exit(1)
+if args[:2] == ["pane", "get"] and cfg.get("no_server"):
+    refuse("server_not_running")
+if st["phase"] == "closed" and args[:2] != ["agent", "list"] and args[0] != "notification":
+    refuse("agent_not_found" if args[0] == "agent" else "pane_not_found")  # as herdr 0.9.5 does
 rc = 0
 if st["phase"] == "new" and args[:2] == ["agent", "list"] and "works_after" in cfg:
     st["lists"] = st.get("lists", 0) + 1  # someone else's message comes in after this many
@@ -68,6 +75,7 @@ elif args[:2] == ["agent", "prompt"] and args[3].split(" ")[0] == "/remote-contr
         st["new"] = "blocked"
     if cfg.get("rc_panel"):  # it was on all along: the command opens its panel
         st["panel"] = True
+    st.update(cfg.get("after_rc") or {})  # what happens while Remote Control is checked
     if "panel_after" in cfg:  # the panel shows after this many screen reads
         st["panel_in"] = cfg["panel_after"]
 elif args[:2] == ["agent", "prompt"]:
@@ -117,6 +125,8 @@ elif args[:2] == ["pane", "run"]:
     if "HANDOFF_LINEAGE=" in args[3] and not cfg.get("someone_else"):  # its SessionStart hook
         state = here.parent / "handoffs" / "state" / "s2.json"
         state.write_text(json.dumps({"dir": lineage}))
+if "closes_on" in cfg and args[:2] == cfg["closes_on"]:  # somebody closes the pane after that call
+    st["phase"] = "closed"
 path.write_text(json.dumps(st))
 sys.exit(rc)
 """
@@ -1323,6 +1333,95 @@ def test_every_failure_says_what_was_in_the_pane(hook, takeover, herdr_stub, mon
     assert "session s2" in line and "'* w1'" in line
 
 
+def pushes(hook, monkeypatch):
+    """The events pushed to the owner from now on."""
+    sent, emit = [], hook.emit
+
+    def record(kind, *args, push=False, **extra):
+        sent.extend([kind] if push else [])
+        emit(kind, *args, **extra)
+    monkeypatch.setattr(hook, "emit", record)
+    return sent
+
+
+@pytest.fixture
+def ticking(hook, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock.__setitem__(0, clock[0] + 5) or clock[0])
+
+
+@pytest.mark.parametrize("closes_on", [
+    ["agent", "wait"], ["pane", "run"], ["agent", "rename"], ["agent", "prompt"]],
+    ids=["before /exit", "at the launch", "before the prompt", "at /exit"])
+@pytest.mark.parametrize("rc", [False, True], ids=["", "with Remote Control"])
+def test_a_takeover_whose_pane_was_closed_ends_quietly(hook, takeover, herdr_stub, tmp_path, ticking,
+                                                       monkeypatch, closes_on, rc):
+    # 2026-12-21: five of them "failed" and alerted, because somebody had closed their panes
+    calls, configure = herdr_stub
+    configure(closes_on=closes_on)
+    if rc:
+        takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(tmp_path / "acc")
+        takeover.job["carry"] = {"rc": "lead"}
+    pushed = pushes(hook, monkeypatch)
+
+    assert hook.respawn(takeover.job) is False
+
+    saved = Path(takeover.job["dir"]) / "gen-01.md"
+    [line] = (hook.ROOT / "respawn.log").read_text().splitlines()
+    assert "the pane was closed" in line and str(saved) in line and saved.exists()
+    [event] = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
+    assert event["kind"] == "respawn-closed" and str(saved) in event["body"] and pushed == []
+    assert record_of(hook) is None and not [c for c in calls() if c[0] == "notification"]
+
+
+def test_a_pane_closed_before_the_handoff_was_consumed_names_the_handoff_itself(hook, takeover,
+                                                                               herdr_stub, tmp_path):
+    pane_is(tmp_path, "closed")
+
+    assert hook.respawn(takeover.job) is False
+
+    handoff = Path(takeover.job["dir"]) / "handoff.md"
+    assert str(handoff) in (hook.ROOT / "respawn.log").read_text() and handoff.exists()
+    assert record_of(hook) is None
+
+
+def test_a_retry_whose_pane_was_closed_ends_quietly_too(hook, takeover, herdr_stub, tmp_path):
+    pane_is(tmp_path, "closed")
+
+    assert hook.respawn(dict(takeover.job, retry=True, name="w1", tries=1, failed=5.0)) is False
+
+    [line] = (hook.ROOT / "respawn.log").read_text().splitlines()
+    assert "the pane was closed" in line and record_of(hook) is None
+
+
+@pytest.mark.parametrize("cfg", [
+    {"launch_fails": True}, {"closes_on": ["pane", "run"], "no_server": True}],
+    ids=["a pane without an agent", "herdr doesn't answer"])
+def test_a_takeover_still_fails_unless_herdr_says_the_pane_is_gone(hook, takeover, herdr_stub,
+                                                                   ticking, monkeypatch, cfg):
+    herdr_stub[1](**cfg)
+    pushed = pushes(hook, monkeypatch)
+
+    assert hook.respawn(takeover.job) is False
+
+    assert pushed == ["respawn-failed"] and record_of(hook)["tries"] == 1
+    assert "FAILED" in (hook.ROOT / "respawn.log").read_text()
+
+
+def test_an_account_switch_whose_pane_was_closed_still_fails(hook, switch, herdr_stub, ticking,
+                                                             monkeypatch, capsys):
+    """Somebody waits for its answer, and it has no handoff to name."""
+    job, _ = switch
+    herdr_stub[1](closes_on=["pane", "run"])
+    pushed = pushes(hook, monkeypatch)
+
+    assert hook.respawn(job) is False
+
+    assert pushed == ["account-failed"] and "no ready agent" in capsys.readouterr().err
+    events = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
+    assert [e["kind"] for e in events] == ["account-failed"]
+
+
 def test_a_retry_finds_the_pane_free_and_finishes_the_takeover(hook, takeover, herdr_stub,
                                                                tmp_path):
     calls, configure = herdr_stub
@@ -2410,6 +2509,18 @@ def test_a_message_answered_before_the_prompt_is_due_still_came_first(busy):
 
     [prompt] = prompts(busy.calls)
     assert "Another message reached you" in prompt
+
+
+@pytest.mark.parametrize("cfg, carry", [
+    ({"after_rename": {"new": "working"}}, {}), ({"after_rc": {"new": "working"}}, {"rc": "lead"})],
+    ids=["during the rename", "during the Remote Control check"])
+def test_a_message_that_comes_in_after_the_settle_counts_too(busy, cfg, carry):
+    busy.job["carry"] = carry
+
+    assert busy(new="idle", records="queued", **cfg) is True
+
+    prompt = prompts(busy.calls)[-1]
+    assert "Context handoff" in prompt and "Another message reached you" in prompt
 
 
 PERMISSION = "Do you want to proceed?\n 1. Yes\nEsc to cancel · Tab to amend"

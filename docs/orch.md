@@ -91,6 +91,7 @@ plus the fields of its kind:
 | `report` | the MCP `report` tool | the agent | `report` | |
 | `account` | a switch is queued, asked, resumed, done or dropped, or the default changes | the agent; null for the default | `account`; `when` (`handoff`, `idle`, `now`); `how` (`handoff`, `resume`) when a switch starts; `reason` (`spill`, `limit`) when the spill rule queued it; `session` after a resume | |
 | `account-failed`, `respawn-failed` | a switch or takeover failed | the agent | | yes |
+| `respawn-closed` | a takeover ended because its pane was closed; the body names the handoff | the agent | | |
 | `respawn` | a takeover started its fresh agent | the agent | | |
 | `respawn-dialog` | a takeover's new agent waits at a dialog | the agent | | yes |
 | `restore` | after a reboot, agents came back without their account and flags (one event for all of a pass), or herdr refused to give an agent its name back | null; the agent for a name | | for the first |
@@ -167,7 +168,10 @@ The trigger is pushed once (kind `spill`). An agent on account 1 whose last turn
 message ("You've hit your weekly limit · resets ...", an API error `rate_limit` in the transcript) is resumed on
 account 2 at the next pass, unless the window that message names has reset since: then the agent stays, and a switch
 still pending for that limit is dropped if the rule isn't active. When the reset time is unknown, the limit counts as
-still there. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
+still there. An agent that hit another account's limit and was then resumed on account 1 by hand isn't at its limit
+either: its process started after the message, and its last turn end was on the other account. An agent that hit
+account 2's limit on its first turn there, before any turn end, still counts as at its limit after being resumed on
+account 1. The account of each agent is read from its claude process (`CLAUDE_CONFIG_DIR`).
 `--spill off` turns the rule off and drops the switches it queued. The rule and whether it has fired show in
 `orch account --json` and `orch status --json`.
 

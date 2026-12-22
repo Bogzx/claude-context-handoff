@@ -1459,6 +1459,7 @@ def accounts(world, tmp_path, monkeypatch):
             out[st["pane"]] = (st.get("pid"), st.get("account", "1"))
         return out
     monkeypatch.setattr(world.orch, "pane_claudes", claudes)
+    monkeypatch.setattr(world.orch, "started_at", lambda pid: None)  # no real /proc
     jobs.handoffs = []
 
     def request_handoff(pane, session, cwd, sw):
@@ -2066,6 +2067,52 @@ def test_a_limit_hit_again_after_the_reset_moves_its_agent(world, accounts):
     assert [j["pane"] for j in accounts] == [W1]
 
 
+def runs_on_1_since(world, monkeypatch, started, before):
+    """W1's process, on account 1 now. Its status is from the turn ends before that: a resume
+    writes none."""
+    idle_with_status(world, W1, account=before, context_tokens=300_000)
+    monkeypatch.setattr(world.orch, "pane_claudes", lambda: {W1: (4242, "1")})
+    monkeypatch.setattr(world.orch, "started_at", lambda pid: started if pid == 4242 else None)
+
+
+@pytest.mark.parametrize("pending_one", [False, True], ids=["none pending", "one pending"])
+@pytest.mark.parametrize("started, before, moves", [
+    (T0 - 30, "2", False), (T0 - 90, "2", True), (None, "2", True), (T0 - 30, "1", True)],
+    ids=["resumed on account 1 since", "started before the limit", "start unknown",
+         "started again on the account of the limit"])
+def test_an_agent_resumed_on_another_account_is_not_at_its_limit_there(
+        world, accounts, monkeypatch, started, before, moves, pending_one):
+    queue(world, active=False, **({"w1_p1": "limit"} if pending_one else {}))
+    runs_on_1_since(world, monkeypatch, started, before)
+    transcript(world, "s-new", PROMPT, limit_at(T0 - 60))
+
+    world.orch.spill_pass(world.agents, world.orch.pane_claudes(), False)
+
+    assert set(pending(world)) == ({W1} if moves else set())
+
+
+def test_a_limit_hit_after_the_resume_counts(world, accounts, monkeypatch):
+    queue(world, active=False)
+    runs_on_1_since(world, monkeypatch, T0 - 30, "2")
+    transcript(world, "s-new", PROMPT, limit_at(T0 - 60), PROMPT, limit_at(T0 - 10))
+
+    world.orch.spill_pass(world.agents, world.orch.pane_claudes(), False)
+
+    assert set(pending(world)) == {W1}
+
+
+def test_a_process_start_is_read_from_proc(world, tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    (proc / "7").mkdir(parents=True)
+    (proc / "stat").write_text("cpu 1 2\nbtime 1000\nprocesses 5\n")
+    ticks = 5 * os.sysconf("SC_CLK_TCK")
+    (proc / "7" / "stat").write_text(f"7 (a) b) S {'0 ' * 18}{ticks} 0 0\n")
+    monkeypatch.setattr(world.orch, "PROC", proc)
+
+    assert world.orch.started_at(7) == 1005
+    assert world.orch.started_at(8) is None and world.orch.started_at(None) is None
+
+
 def test_a_dropped_switch_is_logged_with_the_reason_it_was_dropped_for(world, accounts):
     queue(world, active=False, w1_p1="spill")
     world.agents.clear()  # an empty list says nothing about the agent
@@ -2171,8 +2218,12 @@ def boot(world, accounts, monkeypatch):
     monkeypatch.setattr(world.orch, "pane_claudes", lambda: {**old(), **new})
     monkeypatch.setattr(world.orch, "is_claude", lambda pid: pid == 4242 or pid in argv)
     monkeypatch.setattr(world.orch.orch_os, "argv", lambda pid: argv[pid])
-    monkeypatch.setattr(world.orch.orch_os, "environ", lambda pid: {"HERDR_PANE_ID": next(
-        (p for p, (n, _) in new.items() if n == pid), W1)})
+
+    def environ(pid):
+        pane, account = next(((p, a) for p, (n, a) in new.items() if n == pid), (W1, "1"))
+        return {"HERDR_PANE_ID": pane, **({} if account == "1" else {
+            "CLAUDE_CONFIG_DIR": str(world.orch.account_dir(account))})}
+    monkeypatch.setattr(world.orch.orch_os, "environ", environ)
     monkeypatch.setattr(world.orch.orch_os, "parent", lambda pid: 0)  # not this machine's processes
     boot.back, boot.new, boot.refuse = back, new, 0
     boot.renames = lambda: [c[2:] for c in called if c[:2] == ("agent", "rename")]
@@ -2319,6 +2370,16 @@ def test_an_agent_that_came_back_as_it_was_is_not_reported(world, accounts, boot
 
     [event] = [e for e in world.events() if e["kind"] == "restore"]
     assert W2 in event["body"] and W1 not in event["body"] and "w1:p3" not in event["body"]
+
+
+def test_an_agent_without_flags_that_came_back_on_its_account_is_not_reported(world, accounts, boot):
+    boot(W1, account="2", args=HERDRS, relaunch=[])  # the command line is herdr's, the account isn't
+    boot(W2, args=HERDRS, relaunch=[])  # the control: it came back on account 1
+
+    world.run("watchdog")
+
+    [event] = [e for e in world.events() if e["kind"] == "restore"]
+    assert W2 in event["body"] and W1 not in event["body"]
 
 
 def test_a_dry_run_restores_and_reports_nothing(world, accounts, boot, capsys):
