@@ -36,6 +36,10 @@ def agent():
                 "terminal_title": cfg.get("new_title", "* w1")}
     return None
 rc = 0
+if st["phase"] == "new" and args[:2] == ["agent", "list"] and "works_after" in cfg:
+    st["lists"] = st.get("lists", 0) + 1  # someone else's message comes in after this many
+    if st["lists"] > cfg["works_after"]:
+        st["new"] = "working"
 if args[:2] == ["agent", "get"]:
     print(json.dumps({"result": {"agent": agent() or {}}}))
 elif args[:2] == ["agent", "list"]:
@@ -62,6 +66,18 @@ elif args[:2] == ["agent", "prompt"]:
         st["phase"] = "old" if cfg.get("stays") else "gone"  # stays: Claude's view keeps running
     elif st["phase"] == "new" and cfg.get("prompt_starts", True):
         st["new"] = "working"
+    if st["phase"] == "new" and args[3] != "/exit":
+        with open(cfg.get("transcript") or here / "none.jsonl", "a") as f:  # as 2.1.355 does
+            if cfg.get("records") in ("queued", "taken mid-turn", "taken after the turn"):
+                f.write(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                    "content": args[3]}) + "\\n")
+            if cfg.get("records") == "taken mid-turn":
+                f.write(json.dumps({"type": "attachment", "attachment": {
+                    "type": "queued_command", "prompt": args[3]}}) + "\\n")
+            if cfg.get("records") == "taken after the turn":
+                f.write(json.dumps({"type": "user", "promptSource": "queued",
+                                    "message": {"role": "user", "content": args[3]}}) + "\\n")
+        st["panel"] = bool(cfg.get("dialog_after_prompt"))
 elif args[:2] == ["agent", "send-keys"]:
     if st["phase"] == "new" and cfg.get("enter_starts"):
         st["new"] = "working"
@@ -2281,6 +2297,127 @@ def test_an_ordinary_takeover_passes_the_prompt_gate_at_once(hook, takeover, her
     gate = made[made.index(["agent", "rename", PANE, "w1"]) + 1:]
     gate = gate[:next(i for i, c in enumerate(gate) if c[:2] == ["agent", "prompt"])]
     assert len([c for c in gate if c[:2] == ["agent", "read"]]) <= 1  # one ready check
+
+
+@pytest.fixture
+def busy(hook, takeover, herdr_stub, tmp_path, monkeypatch):
+    """A takeover whose new agent works on someone else's message before the takeover prompt."""
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock.__setitem__(0, clock[0] + 5) or clock[0])
+    config = tmp_path / "acc"
+    transcript = config / "projects" / "-work-proj" / "s2.jsonl"
+    transcript.parent.mkdir(parents=True)
+    # the message that came first, and a tool that read the handoff's path: neither is the prompt
+    gen = str(Path(takeover.job["dir"]) / "gen-01.md")
+    jsonl(transcript, [{"type": "user", "message": {"content": "Orchestrator: do post 24"}},
+                       {"type": "user", "message": {"content": [
+                           {"type": "tool_result", "content": gen}]}}])
+    takeover.job["env"]["CLAUDE_CONFIG_DIR"] = str(config)
+    takeover.job["carry"] = {}
+    calls, configure = herdr_stub
+
+    def go(**cfg):
+        configure(**{"new": "working", "transcript": str(transcript), **cfg})
+        return hook.respawn(takeover.job)
+    go.calls, go.job, go.old = calls, takeover.job, takeover.transcript
+    go.log = lambda: (hook.ROOT / "respawn.log").read_text()
+    return go
+
+
+@pytest.mark.parametrize("records, said", [
+    ("taken mid-turn", "took the prompt"), ("taken after the turn", "took the prompt"),
+    ("queued", "queued")])
+def test_a_new_agent_someone_prompted_first_still_gets_the_takeover_prompt(hook, busy, records,
+                                                                           said):
+    # 2026-12-19: four takeovers waited 90 s for an idle agent and gave up
+    assert busy(records=records) is True
+
+    [prompt] = prompts(busy.calls)
+    assert "Context handoff" in prompt and "gen-01.md" in prompt
+    assert "Another message reached you" in prompt
+    assert not [c for c in busy.calls() if c[:2] == ["agent", "send-keys"]]
+    assert record_of(hook) is None  # done: nothing for the watchdog
+    log = busy.log()
+    assert "respawned w1" in log and said in log and "FAILED" not in log
+    assert ("took the prompt" in log) is (records != "queued")
+    [event] = [json.loads(x) for x in (hook.ROOT / "events.jsonl").read_text().splitlines()]
+    assert event["kind"] == "respawn" and ("queued" in event["body"]) is (records == "queued")
+
+
+def test_a_message_that_comes_in_just_before_the_prompt_counts_too(hook, busy):
+    assert busy(new="idle", works_after=2, records="queued") is True
+
+    [prompt] = prompts(busy.calls)
+    assert "Another message reached you" in prompt and "queued" in busy.log()
+
+
+def test_an_ordinary_takeover_prompt_speaks_of_no_other_message(busy):
+    assert busy(new="idle") is True
+    [prompt] = prompts(busy.calls)
+    assert "Another message" not in prompt
+
+
+def test_a_prompt_nobody_saw_arrive_is_a_failure_and_is_not_sent_again(hook, busy):
+    assert busy() is False
+
+    assert len(prompts(busy.calls)) == 1
+    assert [c[3] for c in busy.calls() if c[:2] == ["agent", "send-keys"]] == ["enter"]
+    assert "no sign" in busy.log() and record_of(hook)["tries"] == 1
+
+
+@pytest.mark.parametrize("cfg, state", [
+    ({"screen": "Do you want to proceed?\nEsc to cancel · Tab to amend"}, None),
+    ({"new_title": "claude agents"}, None),
+    ({"someone_else": True}, {}),
+    ({"someone_else": True}, {"dir": "/another/lineage"}),
+    ({"someone_else": True}, {"respawned": 2.0}),
+], ids=["a dialog", "the agents view", "a stranger", "another takeover's", "an older session"])
+def test_a_working_agent_is_prompted_only_if_it_is_the_takeovers_own(hook, busy, cfg, state):
+    if state is not None:
+        (hook.ROOT / "state" / "s2.json").write_text(json.dumps(
+            {"dir": busy.job["dir"], **state} if state else {}))
+
+    assert busy(records="taken mid-turn", **cfg) is False
+
+    assert prompts(busy.calls) == []
+    assert not [c for c in busy.calls() if c[:2] == ["agent", "send-keys"]]
+    assert record_of(hook)["tries"] == 1
+
+
+def test_a_stranger_who_starts_working_before_the_prompt_does_not_get_it(hook, busy):
+    assert busy(new="idle", works_after=2, someone_else=True, records="taken mid-turn") is False
+    assert prompts(busy.calls) == []
+
+
+def test_a_working_new_agent_gets_no_remote_control_command(hook, busy):
+    """Queued behind the turn, its panel would open later with nobody there to close it."""
+    busy.job["carry"] = {"rc": "lead"}
+
+    assert busy(records="taken mid-turn") is True
+
+    [prompt] = prompts(busy.calls)
+    assert "Context handoff" in prompt and "has no Remote Control" in busy.log()
+
+
+def test_the_goal_is_not_typed_into_a_dialog_of_the_turn_that_came_first(hook, busy):
+    jsonl(busy.old, [{"type": "attachment", "attachment": {
+        "type": "goal_status", "met": False, "condition": "all green"}}])
+
+    assert busy(records="queued", dialog_after_prompt=True, panel="Esc to cancel") is True
+
+    assert len(prompts(busy.calls)) == 1 and "/goal not set again" in busy.log()
+
+
+def test_an_account_switch_still_waits_for_an_idle_agent(hook, switch, herdr_stub, monkeypatch):
+    job, _ = switch
+    calls, configure = herdr_stub
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock.__setitem__(0, clock[0] + 5) or clock[0])
+    configure(new="working")
+
+    assert hook.respawn(job) is False
+
+    assert prompts(calls) == [] and "no ready agent" in (hook.ROOT / "respawn.log").read_text()
 
 
 def test_takeover_without_carry_sends_no_remote_control(hook, takeover, herdr_stub):
